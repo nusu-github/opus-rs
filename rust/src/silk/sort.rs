@@ -144,19 +144,7 @@ pub fn insertion_sort_decreasing_f32(a: &mut [f32], idx: &mut [i32], k: usize) {
 /// This mirrors the behaviour of `silk_insertion_sort_increasing_all_values_int16`
 /// and is primarily used for helper table preparation steps.
 pub fn insertion_sort_increasing_all_values_int16(a: &mut [i16]) {
-    if a.is_empty() {
-        return;
-    }
-
-    for i in 1..a.len() {
-        let value = a[i];
-        let mut j = i;
-        while j > 0 && value < a[j - 1] {
-            a[j] = a[j - 1];
-            j -= 1;
-        }
-        a[j] = value;
-    }
+    crate::verified::silk::insertion_sort_increasing_i16_verified(a);
 }
 
 #[cfg(test)]

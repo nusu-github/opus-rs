@@ -9,136 +9,43 @@
 
 use alloc::vec;
 
-use crate::celt::entcode::ec_ilog;
 use crate::celt::entdec::EcDec;
 use crate::celt::entenc::EcEnc;
 use crate::celt::types::{OpusInt16, OpusInt32, OpusUint32, OpusVal32};
+use crate::verified::cwrs as verified_cwrs;
 
 #[path = "cwrs_pvq.rs"]
 mod pvq_data;
 
-use pvq_data::{CELT_PVQ_U_DATA, CELT_PVQ_U_ROW_LENGTHS, CELT_PVQ_U_ROW_OFFSETS};
+use pvq_data::CELT_PVQ_U_DATA;
 
 /// Returns a conservatively large estimate of `log2(val)` with `frac` fractional bits.
-///
-/// Mirrors `log2_frac()` from `celt/cwrs.c`. The routine assumes `val > 0` and that
-/// `frac` is non-negative. The result is guaranteed to be greater than or equal to
-/// the exact value, matching the behaviour of the C implementation which the
-/// bit-allocation heuristics rely on for safety margins.
 #[must_use]
-pub(crate) fn log2_frac(mut val: OpusUint32, frac: OpusInt32) -> OpusInt32 {
+pub(crate) fn log2_frac(val: OpusUint32, frac: OpusInt32) -> OpusInt32 {
     debug_assert!(val > 0);
     debug_assert!(frac >= 0);
-
-    let l = ec_ilog(val);
-    if val & (val - 1) != 0 {
-        if l > 16 {
-            val = ((val - 1) >> ((l - 16) as u32)) + 1;
-        } else {
-            val <<= (16 - l) as u32;
-        }
-
-        let mut acc = (l - 1) << frac;
-        let mut current_frac = frac;
-
-        loop {
-            let b = (val >> 16) as OpusInt32;
-            let shift = current_frac as u32;
-            debug_assert!(current_frac <= 30);
-            acc += b << shift;
-            val = (val + b as OpusUint32) >> (b as u32);
-            val = ((val * val) + 0x7FFF) >> 15;
-
-            if current_frac <= 0 {
-                break;
-            }
-            current_frac -= 1;
-        }
-
-        acc + OpusInt32::from(val > 0x8000)
-    } else {
-        (l - 1) << frac
-    }
+    verified_cwrs::log2_frac_verified(val, frac)
 }
 
 /// Advances a combinatorial row following the `unext()` recurrence from `celt/cwrs.c`.
-///
-/// The slice mirrors the C pointer passed to `unext`, which requires at least two
-/// elements. The `ui0` parameter provides the base case for the new row/column and
-/// matches the final argument of the C helper.
-pub(crate) fn unext(ui: &mut [OpusUint32], mut ui0: OpusUint32) {
+pub(crate) fn unext(ui: &mut [OpusUint32], ui0: OpusUint32) {
     debug_assert!(ui.len() >= 2);
-
-    for j in 1..ui.len() {
-        let ui1 = ui[j]
-            .checked_add(ui[j - 1])
-            .and_then(|acc| acc.checked_add(ui0))
-            .expect("U(n, k) overflowed 32 bits");
-        ui[j - 1] = ui0;
-        ui0 = ui1;
-    }
-
-    if let Some(last) = ui.last_mut() {
-        *last = ui0;
-    }
+    verified_cwrs::unext_verified(ui, ui0);
 }
 
 /// Rewinds a combinatorial row following the `uprev()` recurrence from `celt/cwrs.c`.
-///
-/// The slice mirrors the pointer passed to the C helper and must contain at least two
-/// elements. The `ui0` value supplies the base case for the reconstructed row.
-pub(crate) fn uprev(ui: &mut [OpusUint32], mut ui0: OpusUint32) {
+pub(crate) fn uprev(ui: &mut [OpusUint32], ui0: OpusUint32) {
     debug_assert!(ui.len() >= 2);
-
-    for j in 1..ui.len() {
-        let ui1 = ui[j]
-            .checked_sub(ui[j - 1])
-            .and_then(|acc| acc.checked_sub(ui0))
-            .expect("U(n, k) underflowed 32 bits");
-        ui[j - 1] = ui0;
-        ui0 = ui1;
-    }
-
-    if let Some(last) = ui.last_mut() {
-        *last = ui0;
-    }
+    verified_cwrs::uprev_verified(ui, ui0);
 }
 
 /// Computes the `U(n, k)` row used by the PVQ codeword enumeration logic.
-///
-/// Mirrors `ncwrs_urow()` from the small-footprint path in `celt/cwrs.c`. The
-/// provided buffer must have space for `k + 2` entries, mirroring the layout of
-/// the C implementation where indices `0..=k+1` are populated. The return value is
-/// `V(n, k) = U(n, k) + U(n, k + 1)`.
 #[must_use]
 pub(crate) fn ncwrs_urow(n: usize, k: usize, u: &mut [OpusUint32]) -> OpusUint32 {
     debug_assert!(n >= 2);
     debug_assert!(k > 0);
-
-    let len = k + 2;
-    debug_assert!(u.len() >= len);
-
-    u[0] = 0;
-    u[1] = 1;
-    for (idx, slot) in u.iter_mut().enumerate().skip(2).take(len - 2) {
-        *slot = ((idx as OpusUint32) << 1) - 1;
-    }
-
-    if n > 2 {
-        for _ in 2..n {
-            let slice = &mut u[1..len];
-            unext(slice, 1);
-        }
-    }
-
-    u[k].checked_add(u[k + 1])
-        .expect("V(n, k) overflowed 32 bits")
-}
-
-fn icwrs1(value: OpusInt32) -> (OpusUint32, usize) {
-    let pulses = value.unsigned_abs() as usize;
-    let index = OpusUint32::from(value < 0);
-    (index, pulses)
+    debug_assert!(u.len() >= k + 2);
+    verified_cwrs::ncwrs_urow_verified(n, k, u)
 }
 
 fn icwrs(
@@ -151,51 +58,13 @@ fn icwrs(
     debug_assert!(total_pulses > 0);
     debug_assert!(y.len() >= n);
     debug_assert!(u.len() >= total_pulses + 2);
-
-    u[0] = 0;
-    for (idx, slot) in u.iter_mut().enumerate().skip(1).take(total_pulses + 1) {
-        *slot = ((idx as OpusUint32) << 1) - 1;
-    }
-
-    let last = y[n - 1];
-    let (mut index, pulses_used) = icwrs1(last);
-
-    let mut j = n - 2;
-    index = index
-        .checked_add(u[pulses_used])
-        .expect("icwrs index overflowed 32 bits");
-
-    let mut pulses_acc = pulses_used + y[j].unsigned_abs() as usize;
-    if y[j] < 0 {
-        index = index
-            .checked_add(u[pulses_acc + 1])
-            .expect("icwrs index overflowed 32 bits");
-    }
-
-    while j > 0 {
-        unext(&mut u[..total_pulses + 2], 0);
-        j -= 1;
-        index = index
-            .checked_add(u[pulses_acc])
-            .expect("icwrs index overflowed 32 bits");
-        pulses_acc += y[j].unsigned_abs() as usize;
-        if y[j] < 0 {
-            index = index
-                .checked_add(u[pulses_acc + 1])
-                .expect("icwrs index overflowed 32 bits");
-        }
-    }
-
-    let nc = u[pulses_acc]
-        .checked_add(u[pulses_acc + 1])
-        .expect("V(n, k) overflowed 32 bits");
-    (index, nc)
+    verified_cwrs::icwrs_verified(y, n, total_pulses, u)
 }
 
 fn cwrsi(
     n: usize,
-    mut k: usize,
-    mut index: OpusUint32,
+    k: usize,
+    index: OpusUint32,
     y: &mut [OpusInt32],
     u: &mut [OpusUint32],
 ) -> OpusVal32 {
@@ -203,203 +72,46 @@ fn cwrsi(
     debug_assert!(y.len() >= n);
     debug_assert!(u.len() >= k + 2);
 
+    verified_cwrs::cwrsi_verified(n, k, index, y, u);
     let mut energy: OpusVal32 = 0.0;
-
-    for value_ref in y.iter_mut().take(n) {
-        let sign_threshold = u[k + 1];
-        let sign = if index >= sign_threshold {
-            index -= sign_threshold;
-            -1
-        } else {
-            0
-        };
-
-        let mut pulses_in_dim = k;
-        let mut entry = u[k];
-        while entry > index {
-            k -= 1;
-            entry = u[k];
-        }
-
-        index -= entry;
-        pulses_in_dim -= k;
-
-        let value = if sign == 0 {
-            pulses_in_dim as OpusInt32
-        } else {
-            -(pulses_in_dim as OpusInt32)
-        };
-
-        *value_ref = value;
+    for &value in y.iter().take(n) {
         let val = value as OpusVal32;
         energy += val * val;
-
-        uprev(&mut u[..k + 2], 0);
     }
-
     energy
 }
 
 #[inline]
 fn pvq_u(n: usize, k: usize) -> Option<OpusUint32> {
-    let row = n.min(k);
-    let col = n.max(k);
-    let row_offset = *CELT_PVQ_U_ROW_OFFSETS.get(row)?;
-    let row_len = *CELT_PVQ_U_ROW_LENGTHS.get(row)?;
-    let max_col = row + row_len - 1;
-    if col > max_col {
-        return None;
-    }
-    CELT_PVQ_U_DATA.get(row_offset + col).copied()
-}
-
-#[inline]
-fn pvq_row(row: usize) -> Option<&'static [OpusUint32]> {
-    let offset = *CELT_PVQ_U_ROW_OFFSETS.get(row)?;
-    let length = *CELT_PVQ_U_ROW_LENGTHS.get(row)?;
-    CELT_PVQ_U_DATA.get(offset..offset + row + length)
+    verified_cwrs::pvq_u_verified(n, k, &CELT_PVQ_U_DATA)
 }
 
 #[inline]
 fn pvq_v(n: usize, k: usize) -> Option<OpusUint32> {
-    pvq_u(n, k)?.checked_add(pvq_u(n, k + 1)?)
+    verified_cwrs::pvq_v_verified(n, k, &CELT_PVQ_U_DATA)
 }
 
-#[inline]
-fn accumulate_energy(energy: &mut OpusVal32, value: OpusInt32) {
-    let sample = value as OpusVal32;
-    *energy += sample * sample;
-}
-
-// Mirrors the reference non-small-footprint `cwrsi()` so decode can reuse the
-// static PVQ table instead of rebuilding a workspace row for every band.
 fn cwrsi_pvq(
-    mut n: usize,
-    mut k: usize,
-    mut index: OpusUint32,
+    n: usize,
+    k: usize,
+    index: OpusUint32,
     y: &mut [OpusInt32],
 ) -> Option<OpusVal32> {
     debug_assert!(k > 0);
     debug_assert!(n > 1);
     debug_assert!(y.len() >= n);
 
+    verified_cwrs::cwrsi_pvq_verified(n, k, index, y, &CELT_PVQ_U_DATA)?;
     let mut energy: OpusVal32 = 0.0;
-    let mut out_index = 0usize;
-
-    while n > 2 {
-        if k >= n {
-            let row = pvq_row(n)?;
-            let sign_threshold = *row.get(k + 1)?;
-            let negative = if index >= sign_threshold {
-                index -= sign_threshold;
-                true
-            } else {
-                false
-            };
-
-            let original_k = k;
-            let diagonal = row[n];
-            let p = if diagonal > index {
-                debug_assert!(sign_threshold > diagonal);
-                k = n;
-                loop {
-                    k = k.checked_sub(1)?;
-                    let candidate = pvq_u(k, n)?;
-                    if candidate <= index {
-                        break candidate;
-                    }
-                }
-            } else {
-                loop {
-                    let candidate = *row.get(k)?;
-                    if candidate <= index {
-                        break candidate;
-                    }
-                    k = k.checked_sub(1)?;
-                }
-            };
-
-            index -= p;
-            let magnitude = (original_k - k) as OpusInt32;
-            let value = if negative { -magnitude } else { magnitude };
-            y[out_index] = value;
-            accumulate_energy(&mut energy, value);
-        } else {
-            let zero_threshold = pvq_u(k, n)?;
-            let sign_threshold = pvq_u(k + 1, n)?;
-            if zero_threshold <= index && index < sign_threshold {
-                index -= zero_threshold;
-                y[out_index] = 0;
-            } else {
-                let negative = if index >= sign_threshold {
-                    index -= sign_threshold;
-                    true
-                } else {
-                    false
-                };
-
-                let original_k = k;
-                let p = loop {
-                    k = k.checked_sub(1)?;
-                    let candidate = pvq_u(k, n)?;
-                    if candidate <= index {
-                        break candidate;
-                    }
-                };
-
-                index -= p;
-                let magnitude = (original_k - k) as OpusInt32;
-                let value = if negative { -magnitude } else { magnitude };
-                y[out_index] = value;
-                accumulate_energy(&mut energy, value);
-            }
-        }
-
-        out_index += 1;
-        n -= 1;
+    for &value in y.iter().take(n) {
+        let sample = value as OpusVal32;
+        energy += sample * sample;
     }
-
-    debug_assert_eq!(n, 2);
-
-    let sign_threshold = (2 * k + 1) as OpusUint32;
-    let negative = if index >= sign_threshold {
-        index -= sign_threshold;
-        true
-    } else {
-        false
-    };
-    let original_k = k;
-    k = ((index + 1) >> 1) as usize;
-    if k != 0 {
-        index -= (2 * k - 1) as OpusUint32;
-    }
-    let magnitude = (original_k - k) as OpusInt32;
-    let first = if negative { -magnitude } else { magnitude };
-    y[out_index] = first;
-    accumulate_energy(&mut energy, first);
-
-    let last = if index == 0 {
-        k as OpusInt32
-    } else {
-        -(k as OpusInt32)
-    };
-    y[out_index + 1] = last;
-    accumulate_energy(&mut energy, last);
-
     Some(energy)
 }
 
 fn icwrs_pvq(y: &[OpusInt32], n: usize) -> Option<OpusUint32> {
-    let mut index = OpusUint32::from(y[n - 1] < 0);
-    let mut pulses = y[n - 1].unsigned_abs() as usize;
-    for j in (0..n - 1).rev() {
-        index = index.checked_add(pvq_u(n - j, pulses)?)?;
-        pulses += y[j].unsigned_abs() as usize;
-        if y[j] < 0 {
-            index = index.checked_add(pvq_u(n - j, pulses + 1)?)?;
-        }
-    }
-    Some(index)
+    verified_cwrs::icwrs_pvq_verified(y, n, &CELT_PVQ_U_DATA)
 }
 
 pub(crate) fn encode_pulses(y: &[OpusInt32], n: usize, k: usize, enc: &mut EcEnc<'_>) {

@@ -214,10 +214,6 @@ fn resampler_private_down_fir_interpol(
     output: &mut [i16],
 ) -> usize {
     debug_assert!(index_increment_q16 > 0, "index increment must be positive");
-    let mut out_index = 0usize;
-    let mut index_q16 = 0i32;
-    let half_order = fir_order / 2;
-
     if index_increment_q16 > 0 && max_index_q16 > 0 {
         let required =
             ((i64::from(max_index_q16 - 1) / i64::from(index_increment_q16)) + 1) as usize;
@@ -228,72 +224,31 @@ fn resampler_private_down_fir_interpol(
         );
     }
 
-    while index_q16 < max_index_q16 {
-        let base = (index_q16 >> 16) as usize;
-        let buf_ptr = &buf[base..base + fir_order];
-
-        let sample = match fir_order {
-            RESAMPLER_DOWN_ORDER_FIR0 => {
-                let interpol_ind = smulwb(index_q16 & 0xFFFF, fir_fracs as i32) as usize;
-                let start = half_order * interpol_ind;
-                let forward = &fir_coefs[start..start + half_order];
-                let mirror_index = half_order * (fir_fracs - 1 - interpol_ind);
-                let backward = &fir_coefs[mirror_index..mirror_index + half_order];
-
-                let mut acc = smulwb(buf_ptr[0], i32::from(forward[0]));
-                for k in 1..half_order {
-                    acc = smlawb(acc, buf_ptr[k], i32::from(forward[k]));
-                }
-                for (k, &coef) in backward.iter().enumerate() {
-                    let buf_idx = fir_order - 1 - k;
-                    acc = smlawb(acc, buf_ptr[buf_idx], i32::from(coef));
-                }
-                acc
-            }
-            RESAMPLER_DOWN_ORDER_FIR1 => {
-                let mut acc = smulwb(
-                    buf_ptr[0].wrapping_add(buf_ptr[fir_order - 1]),
-                    i32::from(fir_coefs[0]),
-                );
-                for k in 1..half_order {
-                    let sum = buf_ptr[k].wrapping_add(buf_ptr[fir_order - 1 - k]);
-                    acc = smlawb(acc, sum, i32::from(fir_coefs[k]));
-                }
-                acc
-            }
-            RESAMPLER_DOWN_ORDER_FIR2 => {
-                let mut acc = smulwb(
-                    buf_ptr[0].wrapping_add(buf_ptr[fir_order - 1]),
-                    i32::from(fir_coefs[0]),
-                );
-                for k in 1..half_order {
-                    let sum = buf_ptr[k].wrapping_add(buf_ptr[fir_order - 1 - k]);
-                    acc = smlawb(acc, sum, i32::from(fir_coefs[k]));
-                }
-                acc
-            }
-            _ => unreachable!("unsupported FIR order: {fir_order}"),
-        };
-
-        output[out_index] = sat16(rshift_round(sample, 6));
-        out_index += 1;
-        index_q16 = index_q16.wrapping_add(index_increment_q16);
-    }
-
-    out_index
+    crate::verified::silk::resampler_down_conv_verified(
+        buf,
+        fir_coefs,
+        fir_order,
+        fir_fracs,
+        max_index_q16,
+        index_increment_q16,
+        output,
+    )
 }
 
+#[cfg(test)]
 #[inline]
 fn smulwb(a: i32, b: i32) -> i32 {
     let product = i64::from(a) * i64::from(b as i16);
     (product >> 16) as i32
 }
 
+#[cfg(test)]
 #[inline]
 fn smlawb(a: i32, b: i32, c: i32) -> i32 {
     a.wrapping_add(smulwb(b, c))
 }
 
+#[cfg(test)]
 #[inline]
 fn sat16(value: i32) -> i16 {
     if value > i32::from(i16::MAX) {
@@ -305,6 +260,7 @@ fn sat16(value: i32) -> i16 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn rshift_round(value: i32, shift: u32) -> i32 {
     if shift == 0 {

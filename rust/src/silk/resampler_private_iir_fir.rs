@@ -161,50 +161,35 @@ fn resampler_private_iir_fir_interpol(
         );
     }
 
-    let mut out_index = 0usize;
-    let mut index_q16 = 0i32;
-    while index_q16 < max_index_q16 {
-        let frac = index_q16 & 0xFFFF;
-        let table_index = smulwb(frac, 12) as usize;
-        let base = (index_q16 >> 16) as usize;
-        let buf_ptr = &buf[base..base + RESAMPLER_ORDER_FIR_12];
-
-        let forward = SILK_RESAMPLER_FRAC_FIR_12[table_index];
-        let backward = SILK_RESAMPLER_FRAC_FIR_12[11 - table_index];
-
-        let mut acc = smulbb(buf_ptr[0], forward[0]);
-        acc = smlabb(acc, buf_ptr[1], forward[1]);
-        acc = smlabb(acc, buf_ptr[2], forward[2]);
-        acc = smlabb(acc, buf_ptr[3], forward[3]);
-        acc = smlabb(acc, buf_ptr[4], backward[3]);
-        acc = smlabb(acc, buf_ptr[5], backward[2]);
-        acc = smlabb(acc, buf_ptr[6], backward[1]);
-        acc = smlabb(acc, buf_ptr[7], backward[0]);
-
-        output[out_index] = sat16(rshift_round(acc, 15));
-        out_index += 1;
-        index_q16 = index_q16.wrapping_add(index_increment_q16);
-    }
-
-    out_index
+    crate::verified::silk::resampler_iir_conv_12_verified(
+        buf,
+        &SILK_RESAMPLER_FRAC_FIR_12,
+        max_index_q16,
+        index_increment_q16,
+        output,
+    )
 }
 
+#[cfg(test)]
 #[inline]
 fn smulwb(a: i32, b: i32) -> i32 {
     let product = i64::from(a) * i64::from(b as i16);
     (product >> 16) as i32
 }
 
+#[cfg(test)]
 #[inline]
 fn smulbb(a: i16, b: i16) -> i32 {
     i32::from(a) * i32::from(b)
 }
 
+#[cfg(test)]
 #[inline]
 fn smlabb(acc: i32, a: i16, b: i16) -> i32 {
     acc.wrapping_add(smulbb(a, b))
 }
 
+#[cfg(test)]
 #[inline]
 fn sat16(value: i32) -> i16 {
     if value > i32::from(i16::MAX) {
@@ -216,6 +201,7 @@ fn sat16(value: i32) -> i16 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn rshift_round(value: i32, shift: u32) -> i32 {
     if shift == 0 {

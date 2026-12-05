@@ -14,7 +14,6 @@ use crate::silk::tables_other::SILK_LSB_ICDF;
 use crate::silk::tables_pulses_per_block::{SILK_PULSES_PER_BLOCK_ICDF, SILK_RATE_LEVELS_ICDF};
 
 const SHELL_CODEC_FRAME_LENGTH: usize = 16;
-const LOG2_SHELL_CODEC_FRAME_LENGTH: usize = 4;
 const SILK_MAX_PULSES: usize = 16;
 const ESCAPE_PULSES: usize = SILK_MAX_PULSES + 1;
 const N_RATE_LEVELS: usize = 10;
@@ -28,13 +27,12 @@ const MAX_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;
 const TWELVE_KHZ_10_MS_FRAME: usize = 12 * 10;
 
 fn number_of_shell_blocks(frame_length: usize) -> usize {
-    let mut blocks = frame_length >> LOG2_SHELL_CODEC_FRAME_LENGTH;
-    if blocks * SHELL_CODEC_FRAME_LENGTH < frame_length {
+    let blocks = crate::verified::silk::silk_shell_block_count_verified(frame_length);
+    if blocks * SHELL_CODEC_FRAME_LENGTH > frame_length {
         debug_assert_eq!(
             frame_length, TWELVE_KHZ_10_MS_FRAME,
             "only the 10 ms @ 12 kHz frame requires padding"
         );
-        blocks += 1;
     }
     blocks
 }

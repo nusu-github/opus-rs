@@ -17,7 +17,6 @@ use crate::silk::find_lpc::find_lpc;
 use crate::silk::find_ltp::find_ltp_fix;
 use crate::silk::log2lin::log2lin;
 use crate::silk::ltp_analysis_filter::ltp_analysis_filter;
-use crate::silk::ltp_scale_ctrl::{LtpScaleCtrlParams, ltp_scale_ctrl};
 use crate::silk::process_nlsfs::{ProcessNlsfConfig, process_nlsfs};
 use crate::silk::quant_ltp_gains::silk_quant_ltp_gains;
 use crate::silk::residual_energy::residual_energy;
@@ -120,20 +119,25 @@ pub fn find_pred_coefs(
             nb_subfr,
         );
 
-        // Copy the LTP-scale inputs so we can borrow `indices` mutably without aliasing `common`.
-        let ltp_params = LtpScaleCtrlParams {
-            packet_loss_perc: encoder.common.packet_loss_perc,
-            frames_per_packet: encoder.common.n_frames_per_packet,
-            lbrr_enabled: encoder.common.lbrr_enabled,
-            snr_db_q7: encoder.common.snr_db_q7,
-        };
-        let scale = ltp_scale_ctrl(
-            &ltp_params,
-            &mut encoder.common.indices,
-            cond_coding,
+        let is_independent = matches!(cond_coding, ConditionalCoding::Independent);
+        let frames_per_packet = i32::try_from(encoder.common.n_frames_per_packet)
+            .expect("frames per packet fits in i32");
+        const BASE_Q7: i32 = 128 * 7;
+        let threshold0 = log2lin(BASE_Q7 + 2900 - encoder.common.snr_db_q7);
+        let threshold1 = log2lin(BASE_Q7 + 3900 - encoder.common.snr_db_q7);
+        let (scale_idx, scale_q14) = crate::verified::silk::ltp_scale_index_verified(
+            encoder.common.packet_loss_perc,
+            frames_per_packet,
+            // Mirrors `silk/fixed/LTP_scale_ctrl_FIX.c`: checks `psEnc->sCmn.LBRR_flag`
+            // (whether the current packet carries LBRR data), not static `lbrr_enabled`.
+            encoder.common.lbrr_flag,
+            is_independent,
             control.lt_pred_cod_gain_q7,
+            threshold0,
+            threshold1,
         );
-        control.ltp_scale_q14 = scale;
+        encoder.common.indices.ltp_scale_index = scale_idx as i8;
+        control.ltp_scale_q14 = i32::from(scale_q14);
 
         let x_ptr_offset = encoder.common.ltp_mem_length - order;
         ltp_analysis_filter(

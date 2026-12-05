@@ -39,23 +39,13 @@ struct CombineScratch {
 
 fn combine_and_check(output: &mut [i32], input: &[i32], max_pulses: i32) -> bool {
     debug_assert_eq!(input.len(), output.len() * 2);
-
-    for (index, value) in output.iter_mut().enumerate() {
-        let sum = input[2 * index] + input[2 * index + 1];
-        if sum > max_pulses {
-            return true;
-        }
-        *value = sum;
-    }
-
-    false
+    crate::verified::silk::shell_combine_and_check_verified(output, input, max_pulses)
 }
 
 fn number_of_shell_blocks(frame_length: usize) -> usize {
-    let mut blocks = frame_length >> LOG2_SHELL_CODEC_FRAME_LENGTH;
-    if blocks * SHELL_CODEC_FRAME_LENGTH < frame_length {
+    let blocks = crate::verified::silk::silk_shell_block_count_verified(frame_length);
+    if blocks * SHELL_CODEC_FRAME_LENGTH > frame_length {
         debug_assert_eq!(frame_length, TWELVE_KHZ_10_MS_FRAME);
-        blocks += 1;
     }
     blocks
 }

@@ -48,7 +48,7 @@ use crate::celt::vq::{alg_quant_fixed, alg_unquant_fixed, renormalise_vector_fix
 use crate::celt::{
     BITRES, EcDec, EcEnc, EcEncSnapshot, SPREAD_AGGRESSIVE, SPREAD_LIGHT, SPREAD_NONE,
     SPREAD_NORMAL, celt_exp2, celt_inner_prod, celt_rsqrt, celt_rsqrt_norm, celt_sqrt, celt_sudiv,
-    celt_udiv, dual_inner_prod, ec_ilog,
+    celt_udiv, dual_inner_prod,
     math::{isqrt32, mul_add_f32},
     quant_bands::E_MEANS,
     rate::{QTHETA_OFFSET, QTHETA_OFFSET_TWOPHASE, bits2pulses, get_pulses, pulses2bits},
@@ -525,10 +525,7 @@ fn frac_mul16(a: i32, b: i32) -> i32 {
 /// implementation across platforms.
 #[must_use]
 pub(crate) fn bitexact_cos(x: i16) -> i16 {
-    let tmp = (4_096 + i32::from(x) * i32::from(x)) >> 13;
-    let mut x2 = tmp;
-    x2 = (32_767 - x2) + frac_mul16(x2, -7_651 + frac_mul16(x2, 8_277 + frac_mul16(-626, x2)));
-    (1 + x2) as i16
+    crate::verified::rate::bitexact_cos_verified(x)
 }
 
 /// Bit-exact logarithmic tangent helper used by the stereo analysis logic.
@@ -538,19 +535,7 @@ pub(crate) fn bitexact_cos(x: i16) -> i16 {
 /// evaluating the polynomial approximation.
 #[must_use]
 pub(crate) fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
-    let lc = ec_ilog(icos as u32) as i32;
-    let ls = ec_ilog(isin as u32) as i32;
-
-    let shift_cos = 15 - lc;
-    debug_assert!(shift_cos >= 0);
-    let icos = icos << shift_cos;
-
-    let shift_sin = 15 - ls;
-    debug_assert!(shift_sin >= 0);
-    let isin = isin << shift_sin;
-
-    ((ls - lc) << 11) + frac_mul16(isin, frac_mul16(isin, -2_597) + 7_932)
-        - frac_mul16(icos, frac_mul16(icos, -2_597) + 7_932)
+    crate::verified::rate::bitexact_log2tan_verified(isin, icos)
 }
 
 /// Applies a hysteresis decision to a scalar value.

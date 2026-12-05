@@ -22,37 +22,7 @@ pub fn resampler_private_ar2(
         "output buffer too small: need {} entries",
         input.len()
     );
-
-    for (k, &sample) in input.iter().enumerate() {
-        let out32 = add_lshift32(state[0], i32::from(sample), 8);
-        output_q8[k] = out32;
-
-        let out32 = lshift(out32, 2);
-        state[0] = smlawb(state[1], out32, i32::from(a_q14[0]));
-        state[1] = smulwb(out32, i32::from(a_q14[1]));
-    }
-}
-
-#[inline]
-fn add_lshift32(a: i32, b: i32, shift: u32) -> i32 {
-    a.wrapping_add(b.wrapping_shl(shift))
-}
-
-#[inline]
-fn lshift(value: i32, shift: u32) -> i32 {
-    value.wrapping_shl(shift)
-}
-
-#[inline]
-fn smlawb(a: i32, b: i32, c: i32) -> i32 {
-    let product = i64::from(b) * i64::from(c as i16);
-    a.wrapping_add((product >> 16) as i32)
-}
-
-#[inline]
-fn smulwb(a: i32, b: i32) -> i32 {
-    let product = i64::from(a) * i64::from(b as i16);
-    (product >> 16) as i32
+    crate::verified::silk::resampler_private_ar2_verified(state, output_q8, input, a_q14);
 }
 
 #[cfg(test)]

@@ -7,23 +7,14 @@
 use crate::range::RangeEncoder;
 use crate::silk::SilkRangeDecoder;
 use crate::silk::tables_pulses_per_block::{
-    SILK_SHELL_CODE_TABLE_OFFSETS, SILK_SHELL_CODE_TABLE0, SILK_SHELL_CODE_TABLE1,
-    SILK_SHELL_CODE_TABLE2, SILK_SHELL_CODE_TABLE3,
+    SILK_SHELL_CODE_TABLE0, SILK_SHELL_CODE_TABLE1, SILK_SHELL_CODE_TABLE2, SILK_SHELL_CODE_TABLE3,
 };
+use crate::verified::silk as verified_silk;
 
 const SHELL_CODEC_FRAME_LENGTH: usize = 16;
 
-fn combine_pulses(output: &mut [i32], input: &[i32]) {
-    debug_assert_eq!(input.len(), output.len() * 2);
-
-    for (k, value) in output.iter_mut().enumerate() {
-        *value = input[2 * k] + input[2 * k + 1];
-    }
-}
-
 fn shell_table_slice(table: &[u8], pulses: usize) -> &[u8] {
-    let start = usize::from(SILK_SHELL_CODE_TABLE_OFFSETS[pulses]);
-    let length = pulses + 1;
+    let (start, length) = verified_silk::shell_table_bounds_verified(pulses);
     debug_assert!(start + length <= table.len());
     &table[start..start + length]
 }
@@ -51,17 +42,9 @@ pub fn silk_shell_encoder(encoder: &mut RangeEncoder, pulses0: &[i32]) {
     assert_eq!(pulses0.len(), SHELL_CODEC_FRAME_LENGTH);
     debug_assert!(pulses0.iter().all(|&value| value >= 0));
 
-    let mut pulses1 = [0i32; SHELL_CODEC_FRAME_LENGTH / 2];
-    let mut pulses2 = [0i32; SHELL_CODEC_FRAME_LENGTH / 4];
-    let mut pulses3 = [0i32; SHELL_CODEC_FRAME_LENGTH / 8];
-    let mut pulses4 = [0i32; 1];
+    let (pulses1, pulses2, pulses3, pulses4) = verified_silk::shell_combine_tree_verified(pulses0);
 
-    combine_pulses(&mut pulses1, pulses0);
-    combine_pulses(&mut pulses2, &pulses1);
-    combine_pulses(&mut pulses3, &pulses2);
-    combine_pulses(&mut pulses4, &pulses3);
-
-    encode_split(encoder, pulses3[0], pulses4[0], &SILK_SHELL_CODE_TABLE3);
+    encode_split(encoder, pulses3[0], pulses4, &SILK_SHELL_CODE_TABLE3);
 
     encode_split(encoder, pulses2[0], pulses3[0], &SILK_SHELL_CODE_TABLE2);
 

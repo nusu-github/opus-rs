@@ -35,55 +35,13 @@ pub fn resampler_down2(state: &mut [i32; 2], output: &mut [i16], input: &[i16]) 
         len2
     );
 
-    for k in 0..len2 {
-        let mut in32 = i32::from(input[2 * k]) << 10;
-        let mut y = in32 - state[0];
-        let mut x = smlawb(y, y, i32::from(RESAMPLER_DOWN2_COEF1));
-        let mut out32 = state[0] + x;
-        state[0] = in32 + x;
-
-        in32 = i32::from(input[2 * k + 1]) << 10;
-        y = in32 - state[1];
-        x = smulwb(y, i32::from(RESAMPLER_DOWN2_COEF0));
-        out32 += state[1];
-        out32 += x;
-        state[1] = in32 + x;
-
-        output[k] = sat16(rshift_round(out32, 11));
-    }
-}
-
-#[inline]
-fn smlawb(a: i32, b: i32, coef_q15: i32) -> i32 {
-    let product = i64::from(b) * i64::from(coef_q15 as i16);
-    a.wrapping_add((product >> 16) as i32)
-}
-
-#[inline]
-fn smulwb(a: i32, coef_q15: i32) -> i32 {
-    let product = i64::from(a) * i64::from(coef_q15 as i16);
-    (product >> 16) as i32
-}
-
-#[inline]
-fn sat16(value: i32) -> i16 {
-    if value > i32::from(i16::MAX) {
-        i16::MAX
-    } else if value < i32::from(i16::MIN) {
-        i16::MIN
-    } else {
-        value as i16
-    }
-}
-
-#[inline]
-fn rshift_round(value: i32, shift: u32) -> i32 {
-    assert!(shift > 0);
-    if shift == 1 {
-        (value >> 1) + (value & 1)
-    } else {
-        ((value >> (shift - 1)) + 1) >> 1
-    }
+    crate::verified::silk::resampler_down2_verified(
+        state,
+        output,
+        input,
+        RESAMPLER_DOWN2_COEF0,
+        RESAMPLER_DOWN2_COEF1,
+    );
 }
 
 #[cfg(test)]
