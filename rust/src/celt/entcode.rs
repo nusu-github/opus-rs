@@ -3,6 +3,7 @@
 use alloc::boxed::Box;
 
 use crate::celt::types::{OpusInt32, OpusUint32};
+use crate::verified::range_coder::{self as verified_rc, EcState};
 
 /// Window type used by the entropy coder.
 pub type EcWindow = OpusUint32;
@@ -157,54 +158,64 @@ impl<'a> EcCtx<'a> {
     pub fn error(&self) -> OpusInt32 {
         self.error
     }
+
+    /// Exports the scalar range-coder registers into the Verus-verified [`EcState`].
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn to_verified_state(&self) -> EcState {
+        EcState {
+            storage: self.storage,
+            end_offs: self.end_offs,
+            end_window: self.end_window,
+            nend_bits: self.nend_bits,
+            nbits_total: self.nbits_total,
+            offs: self.offs,
+            rng: self.rng,
+            val: self.val,
+            ext: self.ext,
+            rem: self.rem,
+            error: self.error,
+        }
+    }
+
+    /// Applies updated scalar registers from the Verus-verified [`EcState`].
+    #[inline(always)]
+    pub(crate) fn apply_verified_state(&mut self, st: EcState) {
+        self.storage = st.storage;
+        self.end_offs = st.end_offs;
+        self.end_window = st.end_window;
+        self.nend_bits = st.nend_bits;
+        self.nbits_total = st.nbits_total;
+        self.offs = st.offs;
+        self.rng = st.rng;
+        self.val = st.val;
+        self.ext = st.ext;
+        self.rem = st.rem;
+        self.error = st.error;
+    }
 }
 
 /// Counts the integer binary logarithm of the supplied value.
 #[must_use]
-pub fn ec_ilog(mut v: OpusUint32) -> OpusInt32 {
-    let mut ret = OpusInt32::from(v != 0);
-    let mut m = OpusInt32::from((v & 0xFFFF_0000) != 0) << 4;
-    v >>= m;
-    ret |= m;
-
-    m = OpusInt32::from((v & 0xFF00) != 0) << 3;
-    v >>= m;
-    ret |= m;
-
-    m = OpusInt32::from((v & 0xF0) != 0) << 2;
-    v >>= m;
-    ret |= m;
-
-    m = OpusInt32::from((v & 0xC) != 0) << 1;
-    v >>= m;
-    ret |= m;
-
-    ret + OpusInt32::from((v & 0x2) != 0)
+#[inline]
+pub fn ec_ilog(v: OpusUint32) -> OpusInt32 {
+    verified_rc::ec_ilog(v)
 }
 
 /// Returns the number of whole bits consumed by the coder so far.
 #[must_use]
+#[inline]
 pub fn ec_tell(ctx: &EcCtx<'_>) -> OpusInt32 {
-    ctx.nbits_total - ec_ilog(ctx.rng)
+    let st = ctx.to_verified_state();
+    verified_rc::ec_tell(&st)
 }
 
 /// Returns the number of bits consumed by the coder at a resolution of 1/8th bits.
 #[must_use]
+#[inline]
 pub fn ec_tell_frac(ctx: &EcCtx<'_>) -> OpusUint32 {
-    const CORRECTION: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
-
-    let nbits = (ctx.nbits_total as OpusUint32) << BITRES;
-    let mut l = ec_ilog(ctx.rng);
-    debug_assert!(l >= 16);
-    let r = ctx.rng >> ((l - 16) as u32);
-    let b = (r >> 12) as i32 - 8;
-    debug_assert!((0..CORRECTION.len() as i32).contains(&b));
-    let mut b = b as usize;
-    if r > CORRECTION[b] {
-        b += 1;
-    }
-    l = (l << 3) + b as OpusInt32;
-    nbits.wrapping_sub(l as OpusUint32)
+    let st = ctx.to_verified_state();
+    verified_rc::ec_tell_frac(&st)
 }
 
 /// Lookup table used by the small divisor optimisation in [`celt_udiv`].

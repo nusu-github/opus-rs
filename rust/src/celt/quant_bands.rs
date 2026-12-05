@@ -27,99 +27,20 @@ use libm::floorf;
 
 use crate::celt::math::{celt_exp2, celt_log2};
 const TOTAL_FREQ: u32 = 1 << 15;
-const LAPLACE_MINP: u32 = 1;
-const LAPLACE_NMIN: u32 = 16;
 
 const INV_Q15: f32 = 1.0 / 16_384.0;
 
-fn laplace_get_freq1(fs0: u32, decay: u32) -> u32 {
-    let remaining = TOTAL_FREQ - LAPLACE_MINP * (2 * LAPLACE_NMIN) - fs0;
-    if decay >= 16_384 {
-        0
-    } else {
-        let factor = 16_384 - decay;
-        ((u64::from(remaining) * u64::from(factor)) >> 15) as u32
-    }
-}
-
-fn apply_sign(value: i32, sign: i32) -> i32 {
-    (value + sign) ^ sign
-}
-
-fn laplace_encode(enc: &mut EcEnc<'_>, value: &mut i32, mut fs: u32, decay: u32) {
-    let mut fl = 0u32;
-    let mut val = *value;
-
-    if val != 0 {
-        let sign = if val < 0 { -1 } else { 0 };
-        val = apply_sign(val, sign);
-        let mut i = 1;
-        fl = fs;
-        fs = laplace_get_freq1(fs, decay);
-
-        while fs > 0 && i < val {
-            fs *= 2;
-            fl += fs + 2 * LAPLACE_MINP;
-            fs = ((u64::from(fs) * u64::from(decay)) >> 15) as u32;
-            i += 1;
-        }
-
-        if fs == 0 {
-            let mut ndi_max = (TOTAL_FREQ - fl + LAPLACE_MINP - 1) as i32;
-            ndi_max = (ndi_max - sign) >> 1;
-            let di = core::cmp::min(val - i, ndi_max - 1);
-            fl += ((2 * di + 1 + sign) as u32) * LAPLACE_MINP;
-            fs = core::cmp::min(LAPLACE_MINP, TOTAL_FREQ - fl);
-            *value = apply_sign(i + di, sign);
-        } else {
-            fs += LAPLACE_MINP;
-            if sign == 0 {
-                fl += fs;
-            }
-        }
-
-        debug_assert!(fl + fs <= TOTAL_FREQ);
-        debug_assert!(fs > 0);
-    }
-
-    let high = (fl + fs).min(TOTAL_FREQ);
+fn laplace_encode(enc: &mut EcEnc<'_>, value: &mut i32, fs: u32, decay: u32) {
+    let (clamped, fl, high) =
+        crate::verified::range_coder::laplace_encode_interval(*value, fs, decay);
+    *value = clamped;
     enc.encode_bin(fl, high, 15);
 }
 
-fn laplace_decode(dec: &mut EcDec<'_>, mut fs: u32, decay: u32) -> i32 {
-    let mut val = 0i32;
-    let mut fl = 0u32;
+fn laplace_decode(dec: &mut EcDec<'_>, fs: u32, decay: u32) -> i32 {
     let fm = dec.decode_bin(15);
-
-    if fm >= fs {
-        val += 1;
-        fl = fs;
-        fs = laplace_get_freq1(fs, decay) + LAPLACE_MINP;
-
-        while fs > LAPLACE_MINP && fm >= fl + 2 * fs {
-            fs *= 2;
-            fl += fs;
-            fs = ((u64::from(fs - 2 * LAPLACE_MINP) * u64::from(decay)) >> 15) as u32;
-            fs += LAPLACE_MINP;
-            val += 1;
-        }
-
-        if fs <= LAPLACE_MINP {
-            let di = ((fm - fl) >> 1) as i32;
-            val += di;
-            fl += 2 * di as u32 * LAPLACE_MINP;
-        }
-
-        if fm < fl + fs {
-            val = -val;
-        } else {
-            fl += fs;
-        }
-    }
-
-    let high = (fl + fs).min(TOTAL_FREQ);
+    let (val, fl, high) = crate::verified::range_coder::laplace_decode_interval(fm, fs, decay);
     dec.update(fl, high, TOTAL_FREQ);
-
     val
 }
 

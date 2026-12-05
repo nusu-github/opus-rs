@@ -56,10 +56,12 @@ pub fn resampler_down2_3(
         SILK_RESAMPLER_2_3_COEFS_LQ[0],
         SILK_RESAMPLER_2_3_COEFS_LQ[1],
     ];
-    let fir0 = i32::from(SILK_RESAMPLER_2_3_COEFS_LQ[2]);
-    let fir1 = i32::from(SILK_RESAMPLER_2_3_COEFS_LQ[3]);
-    let fir2 = i32::from(SILK_RESAMPLER_2_3_COEFS_LQ[4]);
-    let fir3 = i32::from(SILK_RESAMPLER_2_3_COEFS_LQ[5]);
+    let block_coefs = [
+        SILK_RESAMPLER_2_3_COEFS_LQ[2],
+        SILK_RESAMPLER_2_3_COEFS_LQ[3],
+        SILK_RESAMPLER_2_3_COEFS_LQ[4],
+        SILK_RESAMPLER_2_3_COEFS_LQ[5],
+    ];
 
     // Fixed-size buffer: ORDER_FIR history + up to RESAMPLER_MAX_BATCH_SIZE_IN AR outputs
     let mut buf = [0i32; RESAMPLER_MAX_BATCH_SIZE_IN + ORDER_FIR];
@@ -83,26 +85,13 @@ pub fn resampler_down2_3(
             &ar_coefs,
         );
 
-        let mut buf_idx = 0usize;
-        let mut counter = block_len;
-        while counter > 2 {
-            let mut res_q6 = smulwb(buf[buf_idx], fir0);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 1], fir1);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 2], fir3);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 3], fir2);
-            output[produced] = sat16(rshift_round(res_q6, 6));
-            produced += 1;
-
-            let mut res_q6 = smulwb(buf[buf_idx + 1], fir2);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 2], fir3);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 3], fir1);
-            res_q6 = smlawb(res_q6, buf[buf_idx + 4], fir0);
-            output[produced] = sat16(rshift_round(res_q6, 6));
-            produced += 1;
-
-            buf_idx += 3;
-            counter -= 3;
-        }
+        let block_produced = crate::verified::silk::resampler_down2_3_block_verified(
+            &buf[..buf_len],
+            block_len,
+            &mut output[produced..],
+            &block_coefs,
+        );
+        produced += block_produced;
 
         processed = end;
 
@@ -114,39 +103,6 @@ pub fn resampler_down2_3(
     fir_state.copy_from_slice(&buf[last_block_len..last_block_len + ORDER_FIR]);
 
     produced
-}
-
-#[inline]
-fn smlawb(a: i32, b: i32, coef_q15: i32) -> i32 {
-    let product = i64::from(b) * i64::from(coef_q15 as i16);
-    a.wrapping_add((product >> 16) as i32)
-}
-
-#[inline]
-fn smulwb(a: i32, coef_q15: i32) -> i32 {
-    let product = i64::from(a) * i64::from(coef_q15 as i16);
-    (product >> 16) as i32
-}
-
-#[inline]
-fn sat16(value: i32) -> i16 {
-    if value > i32::from(i16::MAX) {
-        i16::MAX
-    } else if value < i32::from(i16::MIN) {
-        i16::MIN
-    } else {
-        value as i16
-    }
-}
-
-#[inline]
-fn rshift_round(value: i32, shift: u32) -> i32 {
-    debug_assert!(shift <= 31);
-    if shift == 0 {
-        value
-    } else {
-        (value + (1 << (shift - 1))) >> shift
-    }
 }
 
 #[cfg(test)]

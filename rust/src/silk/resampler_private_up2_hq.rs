@@ -44,76 +44,13 @@ pub fn resampler_private_up2_hq(state: &mut [i32; 6], output: &mut [i16], input:
         input.len() * 2
     );
 
-    for (k, &sample) in input.iter().enumerate() {
-        let in32 = i32::from(sample) << 10;
-
-        let mut y = in32 - state[0];
-        let mut x = smulwb(y, i32::from(SILK_RESAMPLER_UP2_HQ_0[0]));
-        let mut out32_1 = state[0] + x;
-        state[0] = in32 + x;
-
-        y = out32_1 - state[1];
-        x = smulwb(y, i32::from(SILK_RESAMPLER_UP2_HQ_0[1]));
-        let mut out32_2 = state[1] + x;
-        state[1] = out32_1 + x;
-
-        y = out32_2 - state[2];
-        x = smlawb(y, y, i32::from(SILK_RESAMPLER_UP2_HQ_0[2]));
-        out32_1 = state[2] + x;
-        state[2] = out32_2 + x;
-
-        output[2 * k] = sat16(rshift_round(out32_1, 10));
-
-        y = in32 - state[3];
-        x = smulwb(y, i32::from(SILK_RESAMPLER_UP2_HQ_1[0]));
-        out32_1 = state[3] + x;
-        state[3] = in32 + x;
-
-        y = out32_1 - state[4];
-        x = smulwb(y, i32::from(SILK_RESAMPLER_UP2_HQ_1[1]));
-        out32_2 = state[4] + x;
-        state[4] = out32_1 + x;
-
-        y = out32_2 - state[5];
-        x = smlawb(y, y, i32::from(SILK_RESAMPLER_UP2_HQ_1[2]));
-        out32_1 = state[5] + x;
-        state[5] = out32_2 + x;
-
-        output[2 * k + 1] = sat16(rshift_round(out32_1, 10));
-    }
-}
-
-#[inline]
-fn smulwb(a: i32, b_q15: i32) -> i32 {
-    let product = i64::from(a) * i64::from(b_q15 as i16);
-    (product >> 16) as i32
-}
-
-#[inline]
-fn smlawb(a: i32, b: i32, c_q15: i32) -> i32 {
-    let product = i64::from(b) * i64::from(c_q15 as i16);
-    a.wrapping_add((product >> 16) as i32)
-}
-
-#[inline]
-fn sat16(value: i32) -> i16 {
-    if value > i32::from(i16::MAX) {
-        i16::MAX
-    } else if value < i32::from(i16::MIN) {
-        i16::MIN
-    } else {
-        value as i16
-    }
-}
-
-#[inline]
-fn rshift_round(value: i32, shift: u32) -> i32 {
-    assert!(shift > 0);
-    if shift == 1 {
-        (value >> 1) + (value & 1)
-    } else {
-        ((value >> (shift - 1)) + 1) >> 1
-    }
+    crate::verified::silk::resampler_private_up2_hq_verified(
+        state,
+        output,
+        input,
+        &SILK_RESAMPLER_UP2_HQ_0,
+        &SILK_RESAMPLER_UP2_HQ_1,
+    );
 }
 
 #[cfg(test)]

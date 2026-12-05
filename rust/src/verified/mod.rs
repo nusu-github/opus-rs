@@ -38,11 +38,19 @@ macro_rules! verus_loop {
     };
 }
 
+pub mod cwrs;
 pub mod extensions;
 pub mod layout;
 pub mod packet;
+pub mod range_coder;
+pub mod rate;
 pub mod repacketizer;
+pub mod silk;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 #[path = "../../tests/m2a_q1_parsers.rs"]
 mod m2a_q1_parsers_tests;
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[path = "../../tests/m2b_q1_entropy_silk.rs"]
+mod m2b_q1_entropy_silk_tests;

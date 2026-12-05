@@ -6,11 +6,9 @@
 //! structure and maintains behaviour close to the C implementation to ease
 //! verification against the reference sources.
 
-use crate::celt::entcode::{
-    EC_CODE_BITS, EC_CODE_BOT, EC_CODE_SHIFT, EC_CODE_TOP, EC_SYM_BITS, EC_SYM_MAX, EC_UINT_BITS,
-    EC_WINDOW_SIZE, EcCtx, EcWindow, celt_udiv, ec_ilog,
-};
+use crate::celt::entcode::{EC_SYM_BITS, EcCtx, EcWindow};
 use crate::celt::types::{OpusInt32, OpusUint32};
+use crate::verified::range_coder as verified_rc;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -28,19 +26,9 @@ impl<'a> EcEnc<'a> {
     /// Creates a new encoder using the provided output buffer.
     #[must_use]
     pub fn new(buf: &'a mut [u8]) -> Self {
-        let storage = buf.len() as OpusUint32;
+        let st = verified_rc::ec_enc_init(buf.len() as OpusUint32);
         let mut ctx = EcCtx::from_encoder_buffer(buf);
-        ctx.storage = storage;
-        ctx.end_offs = 0;
-        ctx.end_window = 0;
-        ctx.nend_bits = 0;
-        ctx.nbits_total = EC_CODE_BITS as OpusInt32 + 1;
-        ctx.offs = 0;
-        ctx.rng = EC_CODE_TOP;
-        ctx.rem = -1;
-        ctx.val = 0;
-        ctx.ext = 0;
-        ctx.error = 0;
+        ctx.apply_verified_state(st);
         Self { ctx }
     }
 
@@ -56,215 +44,71 @@ impl<'a> EcEnc<'a> {
         &mut self.ctx
     }
 
-    fn write_byte(&mut self, value: OpusUint32) -> OpusInt32 {
-        if self.ctx.offs + self.ctx.end_offs >= self.ctx.storage {
-            -1
-        } else {
-            let idx = self.ctx.offs as usize;
-            self.ctx.buffer_mut()[idx] = value as u8;
-            self.ctx.offs += 1;
-            0
-        }
-    }
-
-    fn write_byte_at_end(&mut self, value: OpusUint32) -> OpusInt32 {
-        if self.ctx.offs + self.ctx.end_offs >= self.ctx.storage {
-            -1
-        } else {
-            self.ctx.end_offs += 1;
-            let idx = (self.ctx.storage - self.ctx.end_offs) as usize;
-            self.ctx.buffer_mut()[idx] = value as u8;
-            0
-        }
-    }
-
-    fn carry_out(&mut self, c: OpusInt32) {
-        if c == EC_SYM_MAX as OpusInt32 {
-            self.ctx.ext = self.ctx.ext.wrapping_add(1);
-        } else {
-            let carry = c >> EC_SYM_BITS;
-            if self.ctx.rem >= 0 {
-                let value = (self.ctx.rem + carry) as OpusUint32;
-                self.ctx.error |= self.write_byte(value);
-            }
-            if self.ctx.ext > 0 {
-                let sym = (EC_SYM_MAX + carry as OpusUint32) & EC_SYM_MAX;
-                while self.ctx.ext > 0 {
-                    self.ctx.error |= self.write_byte(sym);
-                    self.ctx.ext -= 1;
-                }
-            }
-            self.ctx.rem = c & EC_SYM_MAX as OpusInt32;
-        }
-    }
-
-    fn normalize(&mut self) {
-        while self.ctx.rng <= EC_CODE_BOT {
-            self.carry_out((self.ctx.val >> EC_CODE_SHIFT) as OpusInt32);
-            self.ctx.val = (self.ctx.val << EC_SYM_BITS) & (EC_CODE_TOP - 1);
-            self.ctx.rng <<= EC_SYM_BITS;
-            self.ctx.nbits_total += EC_SYM_BITS as OpusInt32;
-        }
-    }
-
     /// Encodes a symbol using cumulative frequencies.
     pub fn encode(&mut self, fl: OpusUint32, fh: OpusUint32, ft: OpusUint32) {
-        let r = celt_udiv(self.ctx.rng, ft);
-        if fl > 0 {
-            let diff = ft - fl;
-            self.ctx.val = self
-                .ctx
-                .val
-                .wrapping_add(self.ctx.rng.wrapping_sub(r.wrapping_mul(diff)));
-            self.ctx.rng = r.wrapping_mul(fh - fl);
-        } else {
-            self.ctx.rng = self.ctx.rng.wrapping_sub(r.wrapping_mul(ft - fh));
-        }
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_encode(&mut st, self.ctx.buffer_mut(), fl, fh, ft);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Encodes a binary symbol with `_bits` bits of precision.
     pub fn encode_bin(&mut self, fl: OpusUint32, fh: OpusUint32, bits: u32) {
-        let r = self.ctx.rng >> bits;
-        let total = 1u32 << bits;
-        if fl > 0 {
-            self.ctx.val = self
-                .ctx
-                .val
-                .wrapping_add(self.ctx.rng.wrapping_sub(r.wrapping_mul(total - fl)));
-            self.ctx.rng = r.wrapping_mul(fh - fl);
-        } else {
-            self.ctx.rng = self.ctx.rng.wrapping_sub(r.wrapping_mul(total - fh));
-        }
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_encode_bin(&mut st, self.ctx.buffer_mut(), fl, fh, bits);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Encodes a bit with probability `1/(1<<logp)` of being one.
     pub fn enc_bit_logp(&mut self, val: OpusInt32, logp: u32) {
-        let r = self.ctx.rng;
-        let l = self.ctx.val;
-        let s = r >> logp;
-        let r_minus_s = r - s;
-        if val != 0 {
-            self.ctx.val = l.wrapping_add(r_minus_s);
-            self.ctx.rng = s;
-        } else {
-            self.ctx.rng = r_minus_s;
-        }
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_bit_logp(&mut st, self.ctx.buffer_mut(), val, logp);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Encodes a symbol using an inverse CDF table with 8-bit entries.
     pub fn enc_icdf(&mut self, s: usize, icdf: &[u8], ftb: u32) {
-        let r = self.ctx.rng >> ftb;
-        if s > 0 {
-            let high = OpusUint32::from(icdf[s - 1]);
-            self.ctx.val = self
-                .ctx
-                .val
-                .wrapping_add(self.ctx.rng.wrapping_sub(r.wrapping_mul(high)));
-            self.ctx.rng = r.wrapping_mul(high - OpusUint32::from(icdf[s]));
-        } else {
-            self.ctx.rng = self
-                .ctx
-                .rng
-                .wrapping_sub(r.wrapping_mul(OpusUint32::from(icdf[s])));
-        }
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_icdf(&mut st, self.ctx.buffer_mut(), s, icdf, ftb);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Encodes a symbol using an inverse CDF table with 16-bit entries.
     pub fn enc_icdf16(&mut self, s: usize, icdf: &[u16], ftb: u32) {
-        let r = self.ctx.rng >> ftb;
-        if s > 0 {
-            let high = OpusUint32::from(icdf[s - 1]);
-            self.ctx.val = self
-                .ctx
-                .val
-                .wrapping_add(self.ctx.rng.wrapping_sub(r.wrapping_mul(high)));
-            self.ctx.rng = r.wrapping_mul(high - OpusUint32::from(icdf[s]));
-        } else {
-            self.ctx.rng = self
-                .ctx
-                .rng
-                .wrapping_sub(r.wrapping_mul(OpusUint32::from(icdf[s])));
-        }
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_icdf16(&mut st, self.ctx.buffer_mut(), s, icdf, ftb);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Encodes an unsigned integer in `[0, ft)`.
     pub fn enc_uint(&mut self, fl: OpusUint32, ft: OpusUint32) {
         assert!(ft > 1);
-        let ft = ft - 1;
-        let mut ftb = (32 - ft.leading_zeros()) as OpusInt32;
-        if ftb as usize > EC_UINT_BITS {
-            ftb -= EC_UINT_BITS as OpusInt32;
-            let ft_small = (ft >> ftb) + 1;
-            let fl_small = fl >> ftb;
-            self.encode(fl_small, fl_small + 1, ft_small);
-            let mask = (1u32 << ftb) - 1;
-            self.enc_bits(fl & mask, ftb as u32);
-        } else {
-            self.encode(fl, fl + 1, ft + 1);
-        }
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_uint(&mut st, self.ctx.buffer_mut(), fl, ft);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Appends raw bits to the tail of the stream.
     pub fn enc_bits(&mut self, fl: OpusUint32, bits: u32) {
         debug_assert!(bits > 0);
-        let mut window = self.ctx.end_window;
-        let mut used = self.ctx.nend_bits;
-        if used as u32 + bits > EC_WINDOW_SIZE as u32 {
-            while used >= EC_SYM_BITS as OpusInt32 {
-                self.ctx.error |=
-                    self.write_byte_at_end((window & EC_SYM_MAX as EcWindow) as OpusUint32);
-                window >>= EC_SYM_BITS;
-                used -= EC_SYM_BITS as OpusInt32;
-            }
-        }
-        window |= (fl as EcWindow) << (used as u32);
-        used += bits as OpusInt32;
-        self.ctx.end_window = window;
-        self.ctx.nend_bits = used;
-        self.ctx.nbits_total += bits as OpusInt32;
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_bits(&mut st, self.ctx.buffer_mut(), fl, bits);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Patches bits at the beginning of the stream once encoding has started.
     pub fn enc_patch_initial_bits(&mut self, val: OpusUint32, nbits: u32) {
         assert!(nbits <= EC_SYM_BITS);
-        let shift = EC_SYM_BITS - nbits;
-        let mask = ((1u32 << nbits) - 1) << shift;
-        let val_masked = (val & ((1u32 << nbits) - 1)) << shift;
-        if self.ctx.offs > 0 {
-            let buffer = self.ctx.buffer_mut();
-            let byte = OpusUint32::from(buffer[0]);
-            buffer[0] = ((byte & !mask) | val_masked) as u8;
-        } else if self.ctx.rem >= 0 {
-            let rem = self.ctx.rem as OpusUint32;
-            self.ctx.rem = ((rem & !mask) | val_masked) as OpusInt32;
-        } else if self.ctx.rng <= (EC_CODE_TOP >> nbits) {
-            let mask_shifted = (mask as OpusUint32) << EC_CODE_SHIFT;
-            self.ctx.val =
-                (self.ctx.val & !mask_shifted) | ((val_masked as OpusUint32) << EC_CODE_SHIFT);
-        } else {
-            self.ctx.error = -1;
-        }
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_patch_initial_bits(&mut st, self.ctx.buffer_mut(), val, nbits);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Shrinks the backing buffer to the requested size.
     pub fn enc_shrink(&mut self, size: OpusUint32) {
         assert!(self.ctx.offs + self.ctx.end_offs <= size);
-        if size < self.ctx.storage {
-            let len = self.ctx.end_offs as usize;
-            if len > 0 {
-                let src_start = (self.ctx.storage - self.ctx.end_offs) as usize;
-                let dst_start = (size - self.ctx.end_offs) as usize;
-                self.ctx
-                    .buffer_mut()
-                    .copy_within(src_start..src_start + len, dst_start);
-            }
-            self.ctx.storage = size;
-        }
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_shrink(&mut st, self.ctx.buffer_mut(), size);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Finalises the encoding process and flushes buffered data.
@@ -310,109 +154,9 @@ impl<'a> EcEnc<'a> {
                 self.ctx.storage
             );
         }
-        let mut window = self.ctx.end_window;
-        let mut used = self.ctx.nend_bits;
-        let mut l: OpusInt32 = EC_CODE_BITS as OpusInt32 - ec_ilog(self.ctx.rng);
-        let mut msk = (EC_CODE_TOP - 1) >> l;
-        let mut end = (self.ctx.val + msk) & !msk;
-        #[cfg(test)]
-        if let Some(frame_idx) = trace_frame {
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].l_init={}", l);
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].msk_init=0x{:08x}", msk);
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].end_init=0x{:08x}", end);
-        }
-        if (end | msk) >= self.ctx.val.wrapping_add(self.ctx.rng) {
-            l += 1;
-            msk >>= 1;
-            end = (self.ctx.val + msk) & !msk;
-        }
-        #[cfg(test)]
-        if let Some(frame_idx) = trace_frame {
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].l_adj={}", l);
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].msk_adj=0x{:08x}", msk);
-            crate::test_trace::trace_println!("opus_enc_done[{frame_idx}].end_adj=0x{:08x}", end);
-        }
-        #[cfg(test)]
-        let mut carry_iter: OpusInt32 = 0;
-        while l > 0 {
-            #[cfg(test)]
-            if let Some(frame_idx) = trace_frame {
-                crate::test_trace::trace_println!(
-                    "opus_enc_done[{frame_idx}].carry[{carry_iter}].in=0x{:08x}",
-                    end >> EC_CODE_SHIFT
-                );
-            }
-            self.carry_out((end >> EC_CODE_SHIFT) as OpusInt32);
-            end = (end << EC_SYM_BITS) & (EC_CODE_TOP - 1);
-            l -= EC_SYM_BITS as OpusInt32;
-            #[cfg(test)]
-            {
-                carry_iter += 1;
-            }
-        }
-        if self.ctx.rem >= 0 || self.ctx.ext > 0 {
-            self.carry_out(0);
-        }
-        #[cfg(test)]
-        if let Some(frame_idx) = trace_frame {
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_carry.offs={}",
-                self.ctx.offs
-            );
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_carry.rem={}",
-                self.ctx.rem
-            );
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_carry.ext={}",
-                self.ctx.ext
-            );
-        }
-        while used >= EC_SYM_BITS as OpusInt32 {
-            self.ctx.error |=
-                self.write_byte_at_end((window & EC_SYM_MAX as EcWindow) as OpusUint32);
-            window >>= EC_SYM_BITS;
-            used -= EC_SYM_BITS as OpusInt32;
-        }
-        #[cfg(test)]
-        if let Some(frame_idx) = trace_frame {
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_window.end_offs={}",
-                self.ctx.end_offs
-            );
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_window.used={}",
-                used
-            );
-            crate::test_trace::trace_println!(
-                "opus_enc_done[{frame_idx}].after_window.window=0x{:08x}",
-                window
-            );
-        }
-        if self.ctx.error == 0 {
-            let start = self.ctx.offs as usize;
-            let end_idx = (self.ctx.storage - self.ctx.end_offs) as usize;
-            self.ctx.buffer_mut()[start..end_idx].fill(0);
-            if used > 0 {
-                if self.ctx.end_offs >= self.ctx.storage {
-                    self.ctx.error = -1;
-                } else {
-                    let l_remaining = -l;
-                    if self.ctx.offs + self.ctx.end_offs >= self.ctx.storage && l_remaining < used {
-                        if l_remaining > 0 {
-                            window &= ((1u32 << l_remaining as u32) - 1) as EcWindow;
-                        } else {
-                            window = 0;
-                        }
-                        self.ctx.error = -1;
-                    }
-                    let idx = (self.ctx.storage - self.ctx.end_offs - 1) as usize;
-                    self.ctx.buffer_mut()[idx] |= window as u8;
-                }
-            }
-        }
-        self.ctx.end_window = window;
-        self.ctx.nend_bits = used;
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_enc_done(&mut st, self.ctx.buffer_mut());
+        self.ctx.apply_verified_state(st);
         #[cfg(test)]
         if let Some(frame_idx) = trace_frame {
             crate::test_trace::trace_println!(
@@ -441,19 +185,9 @@ impl EcEnc<'static> {
     /// Creates an encoder that owns its output buffer.
     #[must_use]
     pub(crate) fn from_owned_buffer(buf: Box<[u8]>) -> Self {
-        let storage = buf.len() as OpusUint32;
+        let st = verified_rc::ec_enc_init(buf.len() as OpusUint32);
         let mut ctx = EcCtx::from_owned_buffer(buf);
-        ctx.storage = storage;
-        ctx.end_offs = 0;
-        ctx.end_window = 0;
-        ctx.nend_bits = 0;
-        ctx.nbits_total = EC_CODE_BITS as OpusInt32 + 1;
-        ctx.offs = 0;
-        ctx.rng = EC_CODE_TOP;
-        ctx.rem = -1;
-        ctx.val = 0;
-        ctx.ext = 0;
-        ctx.error = 0;
+        ctx.apply_verified_state(st);
         Self { ctx }
     }
 

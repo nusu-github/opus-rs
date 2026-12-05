@@ -154,11 +154,11 @@ Every feature discovered across Survey 1–3, Option R1, and the Autonomous Mand
 | # | Name | Scope | Dependencies | Status | Sub-Orch Conv ID |
 |---|------|-------|--------------|--------|------------------|
 | M1 | Phase 0: Toolchain, PR #1 Base, Workspace & `de57d49` Sync | F01–F05 | none | DONE (25/25 gates, 120/120 RFC 8251) | `f63dea4270839a17ea0fb1830f68b6f8` |
-| M2 | Option R1 Q1/Q2 Verus Proofs & `Vec8I32` SIMD TCB | F06–F11 | M1 | PLANNED | TBD |
-| M3 | Option R1 Q3 `Vec8F32` SIMD, Hex Tables, Lean 4 & Gappa Proofs | F12–F16 | M1 | PLANNED | TBD |
-| M4 | Option R1 Q4 Thin `extern "C"` ABI Layer (`libopus` FFI) | F17 | M1 | PLANNED | TBD |
-| M5 | Verified Container & Transport Stack (`ogg-core`, `ogg-opus`, `opus-rtp`) | F18–F21 | M1 | PLANNED | TBD |
-| M6 | `opus-dsp-util` & All 4 `opus-tools` CLI Binaries | F22–F26 | M5 | PLANNED | TBD |
+| M2 | Option R1 Q1/Q2 Verus Proofs & `Vec8I32` SIMD TCB | F06–F11 | M1 | IN_PROGRESS (M2a DONE `7daac03d`; M2b active) | `acee88040f462042192c006d335033c4` (M2b `r2`) |
+| M3 | Option R1 Q3 `Vec8F32` SIMD, Hex Tables, Lean 4 & Gappa Proofs | F12–F16 | M1, M2 (serialized on `rust/`) | PLANNED | TBD |
+| M4 | Option R1 Q4 Thin `extern "C"` ABI Layer (`libopus` FFI) | F17 | M1, M3 (serialized on `rust/`) | PLANNED | TBD |
+| M5 | Verified Container & Transport Stack (`ogg-core`, `ogg-opus`, `opus-rtp`) | F18–F21 | M1 | DONE (M5a `edb5fee8`, M5b `7d2ec121`, M5c `36b9fcd3`, M5d `2c126f55` — 20/20 gates) | `61117a5049c0482e22b5fe4badd6a5ea` |
+| M6 | `opus-dsp-util` & All 4 `opus-tools` CLI Binaries | F22–F26 | M5 | IN_PROGRESS (M6a `f95dd6c7` DONE 5/5; M6b active → M6c) | `a3bc2281ed26dbf39bcff12635cb3231` (M6 `r2`) |
 | M7 | 2-Tier CI Gates, Benchmarks, Final E2E (Tiers 1–4) & Tier-5 Hardening | F27–F29 | M2, M3, M4, M5, M6, E2E (`TEST_READY.md`) | PLANNED | TBD |
 | E2E | E2E Testing Track (Opaque-Box Tiers 1–4 → `TEST_READY.md`) | Opaque-box test infra + Tiers 1–4 covering F01–F28 | none (parallel track) | DONE (383 tests, `TEST_READY.md`) | `ce931cdf423879dd5b20dd4217fc432b` |
 

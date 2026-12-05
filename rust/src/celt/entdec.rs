@@ -9,13 +9,10 @@
 //! sources.
 
 use alloc::boxed::Box;
-use core::cmp::min;
 
-use crate::celt::entcode::{
-    EC_CODE_BITS, EC_CODE_BOT, EC_CODE_EXTRA, EC_CODE_TOP, EC_SYM_BITS, EC_SYM_MAX, EC_UINT_BITS,
-    EC_WINDOW_SIZE, EcCtx, EcWindow, celt_udiv,
-};
+use crate::celt::entcode::EcCtx;
 use crate::celt::types::{OpusInt32, OpusUint32};
+use crate::verified::range_coder as verified_rc;
 
 /// Range decoder operating on a read-only packet buffer.
 #[derive(Clone, Debug)]
@@ -27,27 +24,10 @@ impl<'a> EcDec<'a> {
     /// Creates a new decoder backed by the provided buffer.
     #[must_use]
     pub fn new(buf: &'a [u8]) -> Self {
-        let storage = buf.len() as OpusUint32;
+        let st = verified_rc::ec_dec_init(buf);
         let mut ctx = EcCtx::from_decoder_buffer(buf);
-        ctx.storage = storage;
-        ctx.end_offs = 0;
-        ctx.end_window = 0;
-        ctx.nend_bits = 0;
-        ctx.nbits_total = (EC_CODE_BITS as OpusInt32) + 1
-            - (((EC_CODE_BITS - EC_CODE_EXTRA) / EC_SYM_BITS) as OpusInt32)
-                * EC_SYM_BITS as OpusInt32;
-        ctx.offs = 0;
-        ctx.rng = 1u32 << EC_CODE_EXTRA;
-        ctx.rem = 0;
-        ctx.ext = 0;
-        ctx.error = 0;
-
-        let mut dec = Self { ctx };
-        dec.ctx.rem = OpusInt32::from(dec.read_byte());
-        dec.ctx.val =
-            dec.ctx.rng - 1 - ((dec.ctx.rem as OpusUint32) >> (EC_SYM_BITS - EC_CODE_EXTRA));
-        dec.normalize();
-        dec
+        ctx.apply_verified_state(st);
+        Self { ctx }
     }
 
     /// Borrows the underlying entropy context.
@@ -62,170 +42,74 @@ impl<'a> EcDec<'a> {
         &mut self.ctx
     }
 
-    fn read_byte(&mut self) -> u8 {
-        if self.ctx.offs < self.ctx.storage {
-            let byte = self.ctx.buffer()[self.ctx.offs as usize];
-            self.ctx.offs += 1;
-            byte
-        } else {
-            0
-        }
-    }
-
-    fn read_byte_from_end(&mut self) -> u8 {
-        if self.ctx.end_offs < self.ctx.storage {
-            self.ctx.end_offs += 1;
-            let idx = (self.ctx.storage - self.ctx.end_offs) as usize;
-            self.ctx.buffer()[idx]
-        } else {
-            0
-        }
-    }
-
-    fn normalize(&mut self) {
-        while self.ctx.rng <= EC_CODE_BOT {
-            self.ctx.nbits_total += EC_SYM_BITS as OpusInt32;
-            self.ctx.rng <<= EC_SYM_BITS;
-            let mut sym = self.ctx.rem as OpusUint32;
-            self.ctx.rem = OpusInt32::from(self.read_byte());
-            sym = ((sym << EC_SYM_BITS) | (self.ctx.rem as OpusUint32))
-                >> (EC_SYM_BITS - EC_CODE_EXTRA);
-            let sub = EC_SYM_MAX & !sym;
-            self.ctx.val = ((self.ctx.val << EC_SYM_BITS) + sub) & (EC_CODE_TOP - 1);
-        }
-    }
-
     /// Decodes a symbol with total frequency `ft`.
     #[must_use]
     pub fn decode(&mut self, ft: OpusUint32) -> OpusUint32 {
-        let ext = celt_udiv(self.ctx.rng, ft);
-        self.ctx.ext = ext;
-        let s = (self.ctx.val / ext) as OpusUint32;
-        ft - min(s + 1, ft)
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_decode(&mut st, ft);
+        self.ctx.apply_verified_state(st);
+        ret
     }
 
     /// Decodes a binary symbol with `bits` precision.
     #[must_use]
     pub fn decode_bin(&mut self, bits: u32) -> OpusUint32 {
-        self.ctx.ext = self.ctx.rng >> bits;
-        let s = (self.ctx.val / self.ctx.ext) as OpusUint32;
-        (1u32 << bits) - min(s + 1, 1u32 << bits)
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_decode_bin(&mut st, bits);
+        self.ctx.apply_verified_state(st);
+        ret
     }
 
     /// Updates the decoder interval with the symbol range `[fl, fh)`.
     pub fn update(&mut self, fl: OpusUint32, fh: OpusUint32, ft: OpusUint32) {
-        let s = self.ctx.ext.wrapping_mul(ft - fh);
-        self.ctx.val = self.ctx.val.wrapping_sub(s);
-        self.ctx.rng = if fl > 0 {
-            self.ctx.ext.wrapping_mul(fh - fl)
-        } else {
-            self.ctx.rng.wrapping_sub(s)
-        };
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        verified_rc::ec_dec_update(&mut st, self.ctx.buffer(), fl, fh, ft);
+        self.ctx.apply_verified_state(st);
     }
 
     /// Decodes a bit with probability `1/(1<<logp)` of being 1.
     #[must_use]
     pub fn dec_bit_logp(&mut self, logp: u32) -> OpusInt32 {
-        let r = self.ctx.rng;
-        let d = self.ctx.val;
-        let s = r >> logp;
-        let ret = OpusInt32::from(d < s);
-        if ret == 0 {
-            self.ctx.val = d - s;
-        }
-        self.ctx.rng = if ret != 0 { s } else { r - s };
-        self.normalize();
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_dec_bit_logp(&mut st, self.ctx.buffer(), logp);
+        self.ctx.apply_verified_state(st);
         ret
     }
 
     /// Decodes a symbol using an inverse cumulative distribution in 8-bit form.
     #[must_use]
     pub fn dec_icdf(&mut self, icdf: &[u8], ftb: u32) -> OpusInt32 {
-        let mut s = self.ctx.rng;
-        let d = self.ctx.val;
-        let r = s >> ftb;
-        let mut ret: OpusInt32 = -1;
-        loop {
-            ret += 1;
-            let t = s;
-            let idx = ret as usize;
-            debug_assert!(idx < icdf.len());
-            s = r.wrapping_mul(OpusUint32::from(icdf[idx]));
-            if d >= s {
-                self.ctx.val = d.wrapping_sub(s);
-                self.ctx.rng = t.wrapping_sub(s);
-                self.normalize();
-                return ret;
-            }
-        }
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_dec_icdf(&mut st, self.ctx.buffer(), icdf, ftb);
+        self.ctx.apply_verified_state(st);
+        ret
     }
 
     /// Decodes a symbol using a 16-bit inverse cumulative distribution.
     #[must_use]
     pub fn dec_icdf16(&mut self, icdf: &[u16], ftb: u32) -> OpusInt32 {
-        let mut s = self.ctx.rng;
-        let d = self.ctx.val;
-        let r = s >> ftb;
-        let mut ret: OpusInt32 = -1;
-        loop {
-            ret += 1;
-            let t = s;
-            let idx = ret as usize;
-            debug_assert!(idx < icdf.len());
-            s = r.wrapping_mul(OpusUint32::from(icdf[idx]));
-            if d >= s {
-                self.ctx.val = d.wrapping_sub(s);
-                self.ctx.rng = t.wrapping_sub(s);
-                self.normalize();
-                return ret;
-            }
-        }
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_dec_icdf16(&mut st, self.ctx.buffer(), icdf, ftb);
+        self.ctx.apply_verified_state(st);
+        ret
     }
 
     /// Decodes an unsigned integer in `[0, ft)`.
     #[must_use]
-    pub fn dec_uint(&mut self, mut ft: OpusUint32) -> OpusUint32 {
+    pub fn dec_uint(&mut self, ft: OpusUint32) -> OpusUint32 {
         assert!(ft > 1);
-        ft -= 1;
-        let mut ftb = 32 - ft.leading_zeros();
-        if ftb > EC_UINT_BITS as u32 {
-            ftb -= EC_UINT_BITS as u32;
-            let ft_small = (ft >> ftb) + 1;
-            let s = self.decode(ft_small);
-            self.update(s, s + 1, ft_small);
-            let t = ((s as OpusUint32) << ftb) | self.dec_bits(ftb);
-            if t <= ft {
-                return t;
-            }
-            self.ctx.error = 1;
-            ft
-        } else {
-            ft += 1;
-            let s = self.decode(ft);
-            self.update(s, s + 1, ft);
-            s
-        }
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_dec_uint(&mut st, self.ctx.buffer(), ft);
+        self.ctx.apply_verified_state(st);
+        ret
     }
 
     /// Reads raw bits from the tail of the stream.
     #[must_use]
     pub fn dec_bits(&mut self, bits: u32) -> OpusUint32 {
-        let mut window: EcWindow = self.ctx.end_window;
-        let mut available: OpusInt32 = self.ctx.nend_bits;
-        if (available as u32) < bits {
-            while available <= (EC_WINDOW_SIZE as OpusInt32) - EC_SYM_BITS as OpusInt32 {
-                window |= EcWindow::from(self.read_byte_from_end()) << (available as u32);
-                available += EC_SYM_BITS as OpusInt32;
-            }
-        }
-        let mask = (1u32 << bits) - 1;
-        let ret = (window & mask) as OpusUint32;
-        window >>= bits;
-        available -= bits as OpusInt32;
-        self.ctx.end_window = window;
-        self.ctx.nend_bits = available;
-        self.ctx.nbits_total += bits as OpusInt32;
+        let mut st = self.ctx.to_verified_state();
+        let ret = verified_rc::ec_dec_bits(&mut st, self.ctx.buffer(), bits);
+        self.ctx.apply_verified_state(st);
         ret
     }
 
@@ -240,27 +124,10 @@ impl EcDec<'static> {
     /// Creates a decoder that owns its packet buffer.
     #[must_use]
     pub(crate) fn from_owned_buffer(buf: Box<[u8]>) -> Self {
-        let storage = buf.len() as OpusUint32;
+        let st = verified_rc::ec_dec_init(&buf);
         let mut ctx = EcCtx::from_owned_buffer(buf);
-        ctx.storage = storage;
-        ctx.end_offs = 0;
-        ctx.end_window = 0;
-        ctx.nend_bits = 0;
-        ctx.nbits_total = (EC_CODE_BITS as OpusInt32) + 1
-            - (((EC_CODE_BITS - EC_CODE_EXTRA) / EC_SYM_BITS) as OpusInt32)
-                * EC_SYM_BITS as OpusInt32;
-        ctx.offs = 0;
-        ctx.rng = 1u32 << EC_CODE_EXTRA;
-        ctx.rem = 0;
-        ctx.ext = 0;
-        ctx.error = 0;
-
-        let mut dec = Self { ctx };
-        dec.ctx.rem = OpusInt32::from(dec.read_byte());
-        dec.ctx.val =
-            dec.ctx.rng - 1 - ((dec.ctx.rem as OpusUint32) >> (EC_SYM_BITS - EC_CODE_EXTRA));
-        dec.normalize();
-        dec
+        ctx.apply_verified_state(st);
+        Self { ctx }
     }
 }
 
@@ -284,7 +151,10 @@ mod tests {
 
     use super::EcDec;
     use crate::celt::EcEnc;
-    use crate::celt::entcode::{EC_CODE_BITS, EC_CODE_EXTRA, EC_SYM_BITS, EC_WINDOW_SIZE};
+    use crate::celt::entcode::{
+        EC_CODE_BITS, EC_CODE_BOT, EC_CODE_EXTRA, EC_CODE_TOP, EC_SYM_BITS, EC_SYM_MAX,
+        EC_WINDOW_SIZE,
+    };
     use crate::celt::types::{OpusInt32, OpusUint32};
 
     fn reference_initial_state(
@@ -306,7 +176,7 @@ mod tests {
         let mut val = rng - 1 - ((rem as OpusUint32) >> (EC_SYM_BITS - EC_CODE_EXTRA));
         let mut nbits_total = nbits_total;
         let mut rem = rem;
-        while rng <= super::EC_CODE_BOT {
+        while rng <= EC_CODE_BOT {
             nbits_total += EC_SYM_BITS as OpusInt32;
             rng <<= EC_SYM_BITS;
             let mut sym = rem as OpusUint32;
@@ -318,8 +188,8 @@ mod tests {
                 0
             };
             sym = ((sym << EC_SYM_BITS) | (rem as OpusUint32)) >> (EC_SYM_BITS - EC_CODE_EXTRA);
-            let sub = super::EC_SYM_MAX & !sym;
-            val = ((val << EC_SYM_BITS) + sub) & (super::EC_CODE_TOP - 1);
+            let sub = EC_SYM_MAX & !sym;
+            val = ((val << EC_SYM_BITS) + sub) & (EC_CODE_TOP - 1);
         }
         (nbits_total, rng, val, offs, rem)
     }

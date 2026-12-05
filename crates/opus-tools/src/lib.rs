@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
 //! Pure-Rust `opus-tools` CLI suite (`opusenc`, `opusdec`, `opusinfo`, `opusrtp`).
-//!
-//! M1b skeleton. Full CLI parity with `xiph/opus-tools@41105874` lands in M6 (`F23`-`F26`).
 
 use core::fmt;
+
+pub mod cli_args;
+pub mod dec;
+pub mod enc;
+pub mod picture_spec;
+pub mod range;
+pub mod url;
 
 pub use ogg_core::OggError;
 pub use ogg_opus::OggOpusError;

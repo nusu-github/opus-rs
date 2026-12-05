@@ -266,13 +266,8 @@ fn compute_inv_ratio_q16(
     up2x: u32,
 ) -> Result<i32, ResamplerInitError> {
     debug_assert!(fs_hz_in > 0 && fs_hz_out > 0);
-    let shift = 16 + up2x;
-    let numerator = i64::from(fs_hz_in) << shift;
-    let mut inv_ratio_q16 = numerator / i64::from(fs_hz_out);
-    while ((inv_ratio_q16 * i64::from(fs_hz_out)) >> 16) < (i64::from(fs_hz_in) << up2x) {
-        inv_ratio_q16 += 1;
-    }
-    i32::try_from(inv_ratio_q16).map_err(|_| ResamplerInitError::UnsupportedRatio)
+    crate::verified::silk::resampler_inv_ratio_q16_verified(fs_hz_in, fs_hz_out, up2x)
+        .ok_or(ResamplerInitError::UnsupportedRatio)
 }
 
 fn down_fir_config(fs_hz_in: i32, fs_hz_out: i32) -> Option<(usize, usize, &'static [i16])> {

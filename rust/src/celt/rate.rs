@@ -17,14 +17,15 @@ pub(crate) use qext_rate::clt_compute_extra_allocation_fixed;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::{max, min};
-use core::convert::TryFrom;
+use core::cmp::min;
 
 use crate::celt::cwrs::get_required_bits;
-use crate::celt::entcode::{BITRES, celt_udiv};
+use crate::celt::entcode::BITRES;
 use crate::celt::entdec::EcDec;
 use crate::celt::entenc::EcEnc;
 use crate::celt::types::{OpusCustomMode, OpusInt16, OpusInt32, OpusUint32, PulseCacheData};
+use crate::verified::cwrs as verified_cwrs;
+use crate::verified::rate as verified_rate;
 
 /// Maximum pseudo-pulse index described in the C headers.
 pub(crate) const MAX_PSEUDO: i32 = 40;
@@ -213,19 +214,10 @@ mod alloc_interp_trace {
 /// map one-to-one, after which the sequence doubles every eight indices while
 /// repeating the base pattern modulo eight.
 pub(crate) fn get_pulses(i: i32) -> i32 {
-    if i < 8 {
-        i
-    } else {
-        (8 + (i & 7)) << ((i >> 3) - 1)
-    }
+    verified_rate::get_pulses_verified(i)
 }
 
 /// Converts a bit budget into the number of PVQ pulses for the given band.
-///
-/// Mirrors the inline helper from `celt/rate.h`. The function performs a
-/// binary search through the cached pulse tables embedded in
-/// [`OpusCustomMode`], matching the behaviour of the reference C
-/// implementation while relying on Rust's slice indexing for safety.
 #[must_use]
 pub(crate) fn bits2pulses(mode: &OpusCustomMode<'_>, band: usize, lm: i32, bits: i32) -> i32 {
     debug_assert!(band < mode.num_ebands);
@@ -243,40 +235,10 @@ pub(crate) fn bits2pulses(mode: &OpusCustomMode<'_>, band: usize, lm: i32, bits:
     }
 
     let table = &mode.cache.bits[cache_index as usize..];
-    let mut lo = 0i32;
-    let mut hi = i32::from(table[0]);
-    let max_index = (table.len().saturating_sub(1)) as i32;
-    hi = hi.min(max_index.max(0));
-    let target = bits - 1;
-
-    for _ in 0..LOG_MAX_PSEUDO {
-        let mid = (lo + hi + 1) >> 1;
-        let value = i32::from(table[mid as usize]);
-        if value >= target {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-
-    let lo_value = if lo == 0 {
-        -1
-    } else {
-        i32::from(table[lo as usize])
-    };
-    let hi_value = i32::from(table[hi as usize]);
-
-    if target - lo_value <= hi_value - target {
-        lo
-    } else {
-        hi
-    }
+    verified_rate::bits2pulses_search_verified(table, bits)
 }
 
 /// Returns the number of bits consumed by `pulses` for the requested band.
-///
-/// Matches the inline helper from `celt/rate.h`, using the cached pulse tables
-/// stored in [`OpusCustomMode`].
 #[must_use]
 pub(crate) fn pulses2bits(mode: &OpusCustomMode<'_>, band: usize, lm: i32, pulses: i32) -> i32 {
     if pulses == 0 {
@@ -294,37 +256,12 @@ pub(crate) fn pulses2bits(mode: &OpusCustomMode<'_>, band: usize, lm: i32, pulse
     }
 
     let table = &mode.cache.bits[cache_index as usize..];
-    let index = pulses as usize;
-    if index >= table.len() {
-        i32::from(*table.last().unwrap_or(&0)) + 1
-    } else {
-        i32::from(table[index]) + 1
-    }
+    verified_rate::pulses2bits_lookup_verified(table, pulses)
 }
 
 /// Determines if `V(N, K)` fits inside an unsigned 32-bit integer.
-///
-/// In the reference C implementation this guard is only compiled for custom
-/// modes.  It precomputes the limits for both `N` and `K` and applies the same
-/// branching logic, allowing the port to reuse the pulse cache generation logic
-/// without pulling in the full rate control module.
 pub(crate) fn fits_in32(n: i32, k: i32) -> bool {
-    const MAX_N: [i16; 15] = [
-        32767, 32767, 32767, 1476, 283, 109, 60, 40, 29, 24, 20, 18, 16, 14, 13,
-    ];
-    const MAX_K: [i16; 15] = [
-        32767, 32767, 32767, 32767, 1172, 238, 95, 53, 36, 27, 22, 18, 16, 15, 13,
-    ];
-
-    if n >= 14 {
-        if k >= 14 {
-            false
-        } else {
-            n <= i32::from(MAX_N[k as usize])
-        }
-    } else {
-        k <= i32::from(MAX_K[n as usize])
-    }
+    verified_cwrs::fits_in32_verified(n, k)
 }
 
 /// Recomputes the pulse cache used by custom modes.
@@ -545,59 +482,37 @@ pub(crate) fn interp_bits2pulses(
     debug_assert!(thresh.len() >= end);
     debug_assert!(cap.len() >= end);
 
-    const ALLOC_STEPS: OpusInt32 = 6;
-
     let alloc_floor = channels << BITRES;
-    let stereo_shift = if channels > 1 { 1 } else { 0 };
-    let log_m = lm << BITRES;
 
-    let mut lo: OpusInt32 = 0;
-    let mut hi: OpusInt32 = 1 << ALLOC_STEPS;
-    for _ in 0..ALLOC_STEPS {
-        let mid = (lo + hi) >> 1;
-        let mut psum = 0;
+    let (lo, mut psum) = verified_rate::interp_bits_binary_search_verified(
+        start,
+        end,
+        bits1,
+        bits2,
+        thresh,
+        cap,
+        total,
+        alloc_floor,
+        bits,
+    );
+    #[cfg(not(test))]
+    let _ = lo;
+
+    #[cfg(test)]
+    if let Some(frame_idx) = alloc_interp_trace::current_frame_idx() {
         let mut done = false;
         for j in (start..end).rev() {
-            let tmp = bits1[j] + ((mid * bits2[j]) >> ALLOC_STEPS);
-            if tmp >= thresh[j] || done {
+            let tmp = bits1[j] + ((lo * bits2[j]) >> 6);
+            if tmp >= thresh[j] {
                 done = true;
-                psum += min(tmp, cap[j]);
-            } else if tmp >= alloc_floor {
-                psum += alloc_floor;
             }
-        }
-        if psum > total {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-
-    let mut psum = 0;
-    let mut done = false;
-    for j in (start..end).rev() {
-        let mut tmp = bits1[j] + ((lo * bits2[j]) >> ALLOC_STEPS);
-        if tmp < thresh[j] && !done {
-            if tmp >= alloc_floor {
-                tmp = alloc_floor;
-            } else {
-                tmp = 0;
-            }
-        } else {
-            done = true;
-        }
-        tmp = min(tmp, cap[j]);
-        bits[j] = tmp;
-        psum += tmp;
-        #[cfg(test)]
-        if let Some(frame_idx) = alloc_interp_trace::current_frame_idx() {
             alloc_interp_trace::dump_init_bits(
                 frame_idx,
                 j,
                 bits1[j],
                 bits2[j],
                 lo,
-                tmp,
+                bits[j],
                 thresh[j],
                 cap[j],
                 alloc_floor,
@@ -620,14 +535,20 @@ pub(crate) fn interp_bits2pulses(
             break;
         }
 
-        let mut left = total - psum;
-        let denom = max(band_end - band_start, 1);
-        let per_coeff = celt_udiv(left.max(0) as OpusUint32, denom as OpusUint32) as OpusInt32;
-        left -= denom * per_coeff;
-        let rem = max(left - (band_prev - band_start), 0);
-        let mut band_bits = bits[j] + per_coeff * band_width + rem;
-        let thresh_j = max(thresh[j], alloc_floor + (1 << BITRES));
+        let skip_budget = verified_rate::compute_band_skip_budget_verified(
+            total,
+            psum,
+            bits[j],
+            thresh[j],
+            alloc_floor,
+            band_start,
+            band_prev,
+            band_end,
+        );
+        let band_bits = skip_budget.band_bits;
+        let thresh_j = skip_budget.thresh_j;
 
+        let mut spent_skip_bit = false;
         if band_bits >= thresh_j {
             let mut skip = false;
             if let Some(enc) = encoder.as_deref_mut() {
@@ -656,23 +577,22 @@ pub(crate) fn interp_bits2pulses(
             if skip {
                 break;
             }
-
-            psum += 1 << BITRES;
-            band_bits -= 1 << BITRES;
+            spent_skip_bit = true;
         }
 
-        psum -= bits[j] + intensity_rsv;
-        if intensity_rsv > 0 {
-            intensity_rsv = OpusInt32::from(LOG2_FRAC_TABLE[j - start]);
-        }
-        psum += intensity_rsv;
-
-        if band_bits >= alloc_floor {
-            psum += alloc_floor;
-            bits[j] = alloc_floor;
-        } else {
-            bits[j] = 0;
-        }
+        let (next_psum, next_intensity_rsv, next_bits_j) =
+            verified_rate::reclaim_skipped_band_verified(
+                psum,
+                bits[j],
+                band_bits,
+                alloc_floor,
+                intensity_rsv,
+                j - start,
+                spent_skip_bit,
+            );
+        psum = next_psum;
+        intensity_rsv = next_intensity_rsv;
+        bits[j] = next_bits_j;
 
         coded_bands -= 1;
     }
@@ -726,123 +646,37 @@ pub(crate) fn interp_bits2pulses(
         *dual_stereo = 0;
     }
 
-    let denom = max(
-        OpusInt32::from(mode.e_bands[coded_bands as usize]) - OpusInt32::from(mode.e_bands[start]),
-        1,
+    let local_balance = verified_rate::distribute_remaining_and_fine_bits_verified(
+        mode.e_bands,
+        mode.log_n,
+        cap,
+        start,
+        coded_bands as usize,
+        end,
+        total,
+        psum,
+        channels,
+        lm,
+        *intensity,
+        *dual_stereo,
+        bits,
+        ebits,
+        fine_priority,
     );
-    let mut left = total - psum;
-    let per_coeff = celt_udiv(left.max(0) as OpusUint32, denom as OpusUint32) as OpusInt32;
-    left -= denom * per_coeff;
-    for (band, bits_entry) in bits
-        .iter_mut()
-        .enumerate()
-        .take(coded_bands as usize)
-        .skip(start)
-    {
-        let width = OpusInt32::from(mode.e_bands[band + 1] - mode.e_bands[band]);
-        *bits_entry += per_coeff * width;
-    }
-    for (band, bits_entry) in bits
-        .iter_mut()
-        .enumerate()
-        .take(coded_bands as usize)
-        .skip(start)
-    {
-        let width = OpusInt32::from(mode.e_bands[band + 1] - mode.e_bands[band]);
-        let add = min(width, left);
-        *bits_entry += add;
-        left -= add;
-    }
+    *balance = local_balance;
 
-    let mut local_balance = 0;
-    for (band, bits_entry) in bits
-        .iter_mut()
-        .enumerate()
-        .take(coded_bands as usize)
-        .skip(start)
-    {
-        let n0 = OpusInt32::from(mode.e_bands[band + 1] - mode.e_bands[band]);
-        let n = n0 << lm;
-        let bit = *bits_entry + local_balance;
-
-        let mut excess;
-        if n > 1 {
-            excess = max(bit - cap[band], 0);
-            *bits_entry = bit - excess;
-
-            let mut den = channels * n;
-            if channels == 2 && n > 2 && *dual_stereo == 0 && (band as OpusInt32) < *intensity {
-                den += 1;
-            }
-            let nclogn = den * (OpusInt32::from(mode.log_n[band]) + log_m);
-            let mut offset = (nclogn >> 1) - den * FINE_OFFSET;
-            if n == 2 {
-                offset += den << (BITRES - 2);
-            }
-            if *bits_entry + offset < (den * 2) << BITRES {
-                offset += nclogn >> 2;
-            } else if *bits_entry + offset < (den * 3) << BITRES {
-                offset += nclogn >> 3;
-            }
-
-            let mut eb = max(0, *bits_entry + offset + (den << (BITRES - 1)));
-            eb = (celt_udiv(eb as OpusUint32, den as OpusUint32) as OpusInt32) >> BITRES;
-            if channels * eb > *bits_entry >> BITRES {
-                eb = *bits_entry >> stereo_shift >> BITRES;
-            }
-            eb = min(eb, MAX_FINE_BITS);
-            fine_priority[band] = if eb * (den << BITRES) >= *bits_entry + offset {
-                1
-            } else {
-                0
-            };
-            *bits_entry -= (channels * eb) << BITRES;
-            ebits[band] = eb;
-        } else {
-            excess = max(0, bit - (channels << BITRES));
-            *bits_entry = bit - excess;
-            ebits[band] = 0;
-            fine_priority[band] = 1;
-        }
-
-        // Rebalance excess bits into fine energy for every band, including
-        // single-coefficient bands, before carrying excess into the next band.
-        if excess > 0 {
-            let extra_fine = min(
-                excess >> (stereo_shift + BITRES),
-                MAX_FINE_BITS - ebits[band],
-            );
-            ebits[band] += extra_fine;
-            let extra_bits = (extra_fine * channels) << BITRES;
-            fine_priority[band] = i32::from(extra_bits >= excess - local_balance);
-            excess -= extra_bits;
-        }
-        local_balance = excess;
-
-        debug_assert!(*bits_entry >= 0);
-        debug_assert!(ebits[band] >= 0);
-        #[cfg(test)]
-        if let Some(frame_idx) = alloc_interp_trace::current_frame_idx() {
+    #[cfg(test)]
+    if let Some(frame_idx) = alloc_interp_trace::current_frame_idx() {
+        for band in start..(coded_bands as usize) {
             alloc_interp_trace::dump_post_fine(
                 frame_idx,
                 band,
-                *bits_entry,
+                bits[band],
                 ebits[band],
                 fine_priority[band],
                 local_balance,
             );
         }
-    }
-
-    *balance = local_balance;
-
-    for band in (coded_bands as usize)..end {
-        let bit_value = bits[band];
-        let eb = bit_value >> stereo_shift >> BITRES;
-        debug_assert!((channels * eb) << BITRES == bit_value);
-        ebits[band] = eb;
-        bits[band] = 0;
-        fine_priority[band] = if eb < 1 { 1 } else { 0 };
     }
 
     coded_bands
@@ -894,104 +728,40 @@ fn clt_compute_allocation_impl(
     #[cfg(test)]
     let _trace_alloc_interp_frame = alloc_interp_trace::begin_frame();
 
-    total = max(total, 0);
-    let len = mode.num_ebands;
-    let mut skip_start = start;
+    let reserved = verified_rate::reserve_allocation_budget_verified(total, channels, start, end);
+    total = reserved.total;
+    let skip_rsv = reserved.skip_rsv;
+    let intensity_rsv = reserved.intensity_rsv;
+    let dual_stereo_rsv = reserved.dual_stereo_rsv;
 
-    let mut skip_rsv = 0;
-    if total >= 1 << BITRES {
-        skip_rsv = 1 << BITRES;
-        total -= skip_rsv;
-    }
+    verified_rate::compute_band_thresholds_and_trim_verified(
+        mode.e_bands,
+        start,
+        end,
+        channels,
+        lm,
+        alloc_trim,
+        thresh,
+        trim_offset,
+    );
 
-    let mut intensity_rsv = 0;
-    let mut dual_stereo_rsv = 0;
-    if channels == 2 {
-        let candidate = OpusInt32::from(LOG2_FRAC_TABLE[end - start]);
-        if candidate <= total {
-            intensity_rsv = candidate;
-            total -= intensity_rsv;
-            if total >= 1 << BITRES {
-                dual_stereo_rsv = 1 << BITRES;
-                total -= dual_stereo_rsv;
-            }
-        }
-    }
-
-    for j in start..end {
-        let n = OpusInt32::from(mode.e_bands[j + 1] - mode.e_bands[j]);
-        let alloc_shift = (lm + BITRES as OpusInt32) as u32;
-        thresh[j] = max(channels << BITRES, (3 * n) << alloc_shift >> 4);
-        let split_shift = (lm + BITRES as OpusInt32) as u32;
-        trim_offset[j] = (channels
-            * n
-            * (alloc_trim - 5 - lm)
-            * OpusInt32::try_from(end - j - 1).unwrap()
-            * (1 << split_shift))
-            >> 6;
-        if (n << lm) == 1 {
-            trim_offset[j] -= channels << BITRES;
-        }
-    }
-
-    let mut lo: OpusInt32 = 1;
-    let mut hi: OpusInt32 = mode.num_alloc_vectors as OpusInt32 - 1;
-    while lo <= hi {
-        let mid = (lo + hi) >> 1;
-        let mut done = false;
-        let mut psum = 0;
-        for j in (start..end).rev() {
-            let n = OpusInt32::from(mode.e_bands[j + 1] - mode.e_bands[j]);
-            let mut bitsj =
-                (channels * n * OpusInt32::from(mode.alloc_vectors[mid as usize * len + j])) << lm
-                    >> 2;
-            if bitsj > 0 {
-                bitsj = max(0, bitsj + trim_offset[j]);
-            }
-            bitsj += offsets[j];
-            if bitsj >= thresh[j] || done {
-                done = true;
-                psum += min(bitsj, cap[j]);
-            } else if bitsj >= channels << BITRES {
-                psum += channels << BITRES;
-            }
-        }
-        if psum > total {
-            hi = mid - 1;
-        } else {
-            lo = mid + 1;
-        }
-    }
-
-    hi = lo;
-    lo -= 1;
-
-    for j in start..end {
-        let n = OpusInt32::from(mode.e_bands[j + 1] - mode.e_bands[j]);
-        let mut bits1j =
-            (channels * n * OpusInt32::from(mode.alloc_vectors[lo as usize * len + j])) << lm >> 2;
-        let mut bits2j = if hi as usize >= mode.num_alloc_vectors {
-            cap[j]
-        } else {
-            (channels * n * OpusInt32::from(mode.alloc_vectors[hi as usize * len + j])) << lm >> 2
-        };
-        if bits1j > 0 {
-            bits1j = max(0, bits1j + trim_offset[j]);
-        }
-        if bits2j > 0 {
-            bits2j = max(0, bits2j + trim_offset[j]);
-        }
-        if lo > 0 {
-            bits1j += offsets[j];
-        }
-        bits2j += offsets[j];
-        if offsets[j] > 0 {
-            skip_start = j;
-        }
-        bits2j = max(0, bits2j - bits1j);
-        bits1[j] = bits1j;
-        bits2[j] = bits2j;
-    }
+    let skip_start = verified_rate::search_alloc_vectors_verified(
+        mode.e_bands,
+        mode.alloc_vectors,
+        mode.num_alloc_vectors,
+        mode.num_ebands,
+        start,
+        end,
+        channels,
+        lm,
+        total,
+        offsets,
+        cap,
+        thresh,
+        trim_offset,
+        bits1,
+        bits2,
+    );
 
     interp_bits2pulses(
         mode,
