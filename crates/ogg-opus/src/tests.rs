@@ -1057,14 +1057,17 @@ fn test_seek_preroll_bisection_and_chained_links() {
 
 #[test]
 fn test_m5c_stubs_preserved() {
-    let tags = OpusTags::new("stub");
+    let tags = OpusTags::new("ogg-opus-m5c");
+    let enc = OggOpusEncoder::new(Vec::<u8>::new(), 48_000, 2, 0, tags)
+        .expect("OggOpusEncoder::new succeeds");
+    let bytes = enc.drain().expect("0-sample drain succeeds");
+    let mut of = OggOpusFile::open(std::io::Cursor::new(bytes)).expect("open 0-sample stream");
+    assert_eq!(of.pcm_total(None).expect("pcm_total"), 0);
+    let mut buf = [0.0f32; 64];
+    assert_eq!(of.read_float(&mut buf).expect("read_float"), 0);
     assert!(matches!(
-        OggOpusEncoder::new(Vec::<u8>::new(), 48_000, 2, 0, tags),
-        Err(OggOpusError::Unimplemented)
-    ));
-    assert!(matches!(
-        OggOpusFile::open(&[0u8; 0][..]),
-        Err(OggOpusError::Unimplemented)
+        OggOpusFile::open_unseekable(&[0u8; 0][..]),
+        Err(OggOpusError::NotFormat)
     ));
     assert_eq!(OpeCtl::GetNbStreams, OpeCtl::GetNbStreams);
     assert_eq!(GainType::Track, GainType::Track);
@@ -1202,5 +1205,1544 @@ fn test_png_indexed_plte_enforces_bit_depth_max_entries() {
         Some(2)
     );
     assert!(parse_png_info(&make_png_indexed_with_depth(8, 8, 1, 3)).is_none());
+}
+
+
+// ================================================================================================
+// M5c Full OggOpusEncoder, OggOpusFile, Resampler, Downmix & Bidirectional C-Interop Tests
+// ================================================================================================
+
+mod m5c_tests {
+    use std::fs;
+    use std::io::{Cursor, Read};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ogg_core::{OggPacket, OggPage, OggStreamState, OggSyncState};
+    use opus_rs::c_style_api::opus_multistream::{
+        opus_multistream_encode_float, opus_multistream_encoder_create,
+    };
+    use opus_rs::opus_packet_get_nb_samples;
+
+    use crate::{
+        downmix_to_stereo, ChannelMapping, GainType, OggOpusEncoder, OggOpusError, OggOpusFile,
+        OpeCtl, OpusHead, OpusTags, SincResampler, OPUS_APPLICATION_AUDIO, OPUS_FRAMESIZE_100_MS,
+        OPUS_FRAMESIZE_10_MS, OPUS_FRAMESIZE_120_MS, OPUS_FRAMESIZE_20_MS, OPUS_FRAMESIZE_2_5_MS,
+        OPUS_FRAMESIZE_40_MS, OPUS_FRAMESIZE_5_MS, OPUS_FRAMESIZE_60_MS, OPUS_FRAMESIZE_80_MS,
+    };
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ogg_opus_m5c_test_{}_{}_{}",
+                std::process::id(),
+                seq,
+                tag
+            ));
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self { path: dir }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct UnseekableReader<R: Read>(R);
+
+    impl<R: Read> Read for UnseekableReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    fn gen_sine_interleaved(
+        frames: usize,
+        channels: usize,
+        rate: u32,
+        freq_hz: f64,
+        amp: f32,
+        start_frame: usize,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = ((start_frame + i) as f64) / f64::from(rate);
+            let s = (2.0 * core::f64::consts::PI * freq_hz * t).sin() as f32 * amp;
+            for c in 0..channels {
+                let phase_shift = if c % 2 == 1 { 0.35 } else { 0.0 };
+                let sc = if c == 0 {
+                    s
+                } else {
+                    (2.0 * core::f64::consts::PI * freq_hz * t + phase_shift).sin() as f32 * amp
+                };
+                out.push(sc);
+            }
+        }
+        out
+    }
+
+    fn write_wav_f32(path: &Path, sample_rate: u32, channels: u16, pcm: &[f32]) {
+        let data_bytes = (pcm.len() * 4) as u32;
+        let riff_size = 36u32 + data_bytes;
+        let byte_rate = sample_rate * u32::from(channels) * 4;
+        let block_align = channels * 4;
+
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in pcm {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(path, &buf).expect("write wav");
+    }
+
+    fn read_wav_f32(path: &Path) -> (u32, u16, Vec<f32>) {
+        let data = fs::read(path).expect("read wav");
+        assert!(data.len() >= 44 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE");
+        let mut pos = 12usize;
+        let mut rate = 0u32;
+        let mut ch = 0u16;
+        let mut fmt_tag = 0u16;
+        let mut bits = 0u16;
+        let mut samples = Vec::new();
+
+        while pos + 8 <= data.len() {
+            let id = &data[pos..pos + 4];
+            let sz = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
+            let body_start = pos + 8;
+            let body_end = (body_start + sz).min(data.len());
+            if id == b"fmt " && body_end >= body_start + 16 {
+                fmt_tag = u16::from_le_bytes([data[body_start], data[body_start + 1]]);
+                ch = u16::from_le_bytes([data[body_start + 2], data[body_start + 3]]);
+                rate = u32::from_le_bytes([
+                    data[body_start + 4],
+                    data[body_start + 5],
+                    data[body_start + 6],
+                    data[body_start + 7],
+                ]);
+                bits = u16::from_le_bytes([data[body_start + 14], data[body_start + 15]]);
+            } else if id == b"data" {
+                let body = &data[body_start..body_end];
+                if fmt_tag == 3 || (fmt_tag == 0xFFFE && bits == 32) {
+                    for &c in body.as_chunks::<4>().0 {
+                        samples.push(f32::from_le_bytes(c));
+                    }
+                } else if bits == 16 {
+                    for &c in body.as_chunks::<2>().0 {
+                        let s = i16::from_le_bytes(c);
+                        samples.push(f32::from(s) / 32768.0);
+                    }
+                }
+            }
+            pos = body_start + sz + (sz & 1);
+        }
+        (rate, ch, samples)
+    }
+
+    fn run_opusinfo(path: &Path) -> String {
+        let out = Command::new("/usr/bin/opusinfo")
+            .arg(path)
+            .output()
+            .expect("run /usr/bin/opusinfo");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            out.status.success(),
+            "opusinfo failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(
+            !stdout.contains("WARNING:") && !stderr.contains("WARNING:"),
+            "opusinfo emitted warning:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        stdout
+    }
+
+    fn run_opusdec_f32(opus_path: &Path, wav_path: &Path) -> (u32, u16, Vec<f32>) {
+        let out = Command::new("/usr/bin/opusdec")
+            .args(["--quiet", "--float", "--rate", "48000"])
+            .arg(opus_path)
+            .arg(wav_path)
+            .output()
+            .expect("run /usr/bin/opusdec");
+        assert!(
+            out.status.success(),
+            "opusdec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        read_wav_f32(wav_path)
+    }
+
+    fn decode_all_float<R: Read>(of: &mut OggOpusFile<R>) -> Vec<f32> {
+        let mut all = Vec::new();
+        let mut buf = vec![0.0f32; 4096];
+        loop {
+            let ch = usize::from(of.channel_count(None).expect("ch"));
+            let n = of.read_float(&mut buf).expect("read_float");
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n * ch]);
+        }
+        all
+    }
+
+    fn decode_all_stereo<R: Read>(of: &mut OggOpusFile<R>) -> Vec<f32> {
+        let mut all = Vec::new();
+        let mut buf = vec![0.0f32; 4096];
+        loop {
+            let n = of.read_float_stereo(&mut buf).expect("read_float_stereo");
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n * 2]);
+        }
+        all
+    }
+
+    fn compute_snr_db(reference: &[f32], test: &[f32]) -> f64 {
+        assert_eq!(reference.len(), test.len());
+        let mut sig = 0.0f64;
+        let mut noise = 0.0f64;
+        for (&r, &t) in reference.iter().zip(test.iter()) {
+            let rf = f64::from(r);
+            let df = rf - f64::from(t);
+            sig += rf * rf;
+            noise += df * df;
+        }
+        if noise <= 1e-18 {
+            return 120.0;
+        }
+        10.0 * (sig / noise).log10()
+    }
+
+    fn compute_corr_and_rms(a: &[f32], b: &[f32]) -> (f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut err_sq = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+            let d = xf - yf;
+            err_sq += d * d;
+        }
+        let corr = if na > 0.0 && nb > 0.0 {
+            dot / (na.sqrt() * nb.sqrt())
+        } else {
+            0.0
+        };
+        let rms = (err_sq / (a.len().max(1) as f64)).sqrt();
+        (corr, rms)
+    }
+
+    fn rms_of(samples: &[f32]) -> f64 {
+        let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum / (samples.len().max(1) as f64)).sqrt()
+    }
+
+    fn extract_all_pages(bytes: &[u8]) -> Vec<OggPage> {
+        let mut sync = OggSyncState::new();
+        sync.write(bytes);
+        let mut pages = Vec::new();
+        loop {
+            let (p_opt, _) = sync.page_out_with_skipped_eof();
+            match p_opt {
+                Some(p) => pages.push(p),
+                None => break,
+            }
+        }
+        pages
+    }
+
+    fn encode_single_raw_opus_packet(pcm: &[f32], channels: usize) -> Vec<u8> {
+        let mapping: &[u8] = if channels == 1 { &[0] } else { &[0, 1] };
+        let mut enc = opus_multistream_encoder_create(
+            48_000,
+            channels,
+            1,
+            channels.saturating_sub(1),
+            mapping,
+            OPUS_APPLICATION_AUDIO,
+        )
+        .expect("ms enc");
+        let mut out = vec![0u8; 4000];
+        let n = opus_multistream_encode_float(&mut enc, pcm, pcm.len() / channels, &mut out)
+            .expect("ms encode");
+        out.truncate(n);
+        out
+    }
+
+    fn build_synthetic_ogg_opus(
+        serial: u32,
+        head: &OpusHead,
+        tags: &OpusTags,
+        audio_pages: &[(Vec<Vec<u8>>, i64, bool)],
+        tags_is_eos: bool,
+    ) -> Vec<u8> {
+        let mut stream = OggStreamState::new(serial);
+        let mut out = Vec::new();
+
+        let head_pkt = OggPacket {
+            data: head.serialize().expect("head ser"),
+            bos: true,
+            eos: false,
+            granule_position: 0,
+            packet_no: 0,
+        };
+        stream.packet_in(&head_pkt).expect("head pkt");
+        while let Some(p) = stream.flush().expect("head flush") {
+            out.extend_from_slice(&p.serialize().expect("page ser"));
+        }
+
+        let tags_pkt = OggPacket {
+            data: tags.serialize(0).expect("tags ser"),
+            bos: false,
+            eos: tags_is_eos,
+            granule_position: 0,
+            packet_no: 1,
+        };
+        stream.packet_in(&tags_pkt).expect("tags pkt");
+        while let Some(p) = stream.flush().expect("tags flush") {
+            out.extend_from_slice(&p.serialize().expect("page ser"));
+        }
+
+        let mut pno = 2i64;
+        for (pkts, gp, is_eos) in audio_pages {
+            for (idx, data) in pkts.iter().enumerate() {
+                let last = idx + 1 == pkts.len();
+                let pkt = OggPacket {
+                    data: data.clone(),
+                    bos: false,
+                    eos: last && *is_eos,
+                    granule_position: if last { *gp } else { -1 },
+                    packet_no: pno,
+                };
+                pno += 1;
+                stream.packet_in(&pkt).expect("audio pkt");
+            }
+            while let Some(p) = stream.flush().expect("audio flush") {
+                out.extend_from_slice(&p.serialize().expect("page ser"));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_f20_t1_01_exact_50000_eos_granule_and_c_interop() {
+        let tmp = TempDirGuard::new("f20_t1_01");
+        let opus_path = tmp.join("exact50k.opus");
+        let wav_path = tmp.join("exact50k.wav");
+
+        let pcm = gen_sine_interleaved(50_000, 2, 48_000, 440.0, 0.5, 0);
+        let mut tags = OpusTags::new("ogg-opus-rs");
+        tags.add_comment("TITLE", "Exact50k").expect("tag");
+
+        let mut enc =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("new_writer");
+        enc.write_float(&pcm, 50_000).expect("write_float");
+        let ogg_bytes = enc.drain().expect("drain");
+
+        // Verify exact EOS granule - pre_skip == 50_000.
+        let pages = extract_all_pages(&ogg_bytes);
+        assert!(pages.len() >= 3);
+        let head = OpusHead::parse(&pages[0].body).expect("head parse");
+        let eos_page = pages.last().expect("eos page");
+        assert!(eos_page.is_eos());
+        assert_eq!(eos_page.granule_position - i64::from(head.pre_skip), 50_000);
+
+        // Verify C opusinfo (exit 0, zero warnings) and C opusdec exact 50,000 frames.
+        fs::write(&opus_path, &ogg_bytes).expect("write opus");
+        let info = run_opusinfo(&opus_path);
+        assert!(info.contains("Exact50k"));
+        let (rate, ch, c_decoded) = run_opusdec_f32(&opus_path, &wav_path);
+        assert_eq!((rate, ch), (48_000, 2));
+        assert_eq!(c_decoded.len() / 2, 50_000);
+
+        // Verify Rust OggOpusFile decodes exact 50,000 frames matching C opusdec.
+        let mut of = OggOpusFile::open_reader(Cursor::new(ogg_bytes)).expect("open_reader");
+        assert_eq!(of.pcm_total(None).expect("pcm_total"), 50_000);
+        let rust_decoded = decode_all_float(&mut of);
+        assert_eq!(rust_decoded.len() / 2, 50_000);
+        assert_eq!(of.pcm_tell(), 50_000);
+        let snr = compute_snr_db(&c_decoded, &rust_decoded);
+        assert!(snr > 35.0, "Rust vs C opusdec SNR too low: {snr:.2} dB");
+    }
+
+    #[test]
+    fn test_f20_t1_02_live_stream_initial_granule_offset() {
+        let head = OpusHead {
+            version: 1,
+            channels: 2,
+            pre_skip: 312,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+            mapping_family: 0,
+            mapping: ChannelMapping::Family0,
+        };
+        let tags = OpusTags::new("live-offset");
+        let mut pages = Vec::new();
+        for i in 0..10usize {
+            let pcm = gen_sine_interleaved(960, 2, 48_000, 440.0, 0.3, i * 960);
+            let pkt = encode_single_raw_opus_packet(&pcm, 2);
+            let gp = 48_000 + ((i + 1) as i64) * 960;
+            pages.push((vec![pkt], gp, i == 9));
+        }
+        let ogg = build_synthetic_ogg_opus(42, &head, &tags, &pages, false);
+
+        // Seekable mode
+        let mut sf = OggOpusFile::open_reader(Cursor::new(ogg.clone())).expect("seekable open");
+        assert_eq!(sf.pcm_total(None).expect("pcm_total"), 9_288);
+        let s_pcm = decode_all_float(&mut sf);
+        assert_eq!(s_pcm.len() / 2, 9_288);
+
+        // Unseekable mode (T4-11 live relay)
+        let mut uf = OggOpusFile::open_unseekable(UnseekableReader(Cursor::new(ogg)))
+            .expect("unseekable open");
+        let u_pcm = decode_all_float(&mut uf);
+        assert_eq!(u_pcm.len() / 2, 9_288);
+    }
+
+    #[test]
+    fn test_f20_t1_03_and_f19_t2_08_gain_and_r128_fallback() {
+        let pcm = gen_sine_interleaved(24_000, 2, 48_000, 440.0, 0.12, 0);
+
+        let mut tags = OpusTags::new("gain-test");
+        // Malformed tags followed by a valid R128_TRACK_GAIN = -1536 (-6 dB) and ALBUM = +512 (+2 dB)
+        tags.add_comment("R128_TRACK_GAIN", "+256").expect("t");
+        tags.add_comment("R128_TRACK_GAIN", "99999").expect("t");
+        tags.add_comment("R128_TRACK_GAIN", "-40000").expect("t");
+        tags.add_comment("R128_TRACK_GAIN", "abc").expect("t");
+        tags.add_comment("R128_TRACK_GAIN", "256 dB").expect("t");
+        tags.add_comment("R128_TRACK_GAIN", "-1536").expect("t");
+        tags.add_comment("R128_ALBUM_GAIN", "512").expect("t");
+
+        let mut enc =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("enc");
+        enc.ctl(OpeCtl::SetHeaderGain(1536)).expect("+6 dB header");
+        enc.write_float(&pcm, 24_000).expect("write");
+        let ogg = enc.drain().expect("drain");
+
+        // Absolute 0 dB baseline
+        let mut f_abs = OggOpusFile::open_reader(Cursor::new(ogg.clone())).expect("open");
+        f_abs.set_gain_offset(GainType::Absolute, 0).expect("abs");
+        let pcm_abs = decode_all_float(&mut f_abs);
+        let rms_abs = rms_of(&pcm_abs[4800..]);
+
+        // Header gain (+6 dB -> ~2x)
+        let mut f_hdr = OggOpusFile::open_reader(Cursor::new(ogg.clone())).expect("open");
+        f_hdr.set_gain_offset(GainType::Header, 0).expect("hdr");
+        let pcm_hdr = decode_all_float(&mut f_hdr);
+        let rms_hdr = rms_of(&pcm_hdr[4800..]);
+        let hdr_db = 20.0 * (rms_hdr / rms_abs).log10();
+        assert!(
+            (hdr_db - 6.0).abs() <= 0.35,
+            "Header gain mismatch: got {hdr_db:.3} dB, expected +6.0 dB"
+        );
+
+        // Track gain (header +6 dB + valid fallback R128_TRACK_GAIN -6 dB = 0 dB)
+        let mut f_trk = OggOpusFile::open_reader(Cursor::new(ogg.clone())).expect("open");
+        f_trk.set_gain_offset(GainType::Track, 0).expect("trk");
+        let pcm_trk = decode_all_float(&mut f_trk);
+        let rms_trk = rms_of(&pcm_trk[4800..]);
+        let trk_db = 20.0 * (rms_trk / rms_abs).log10();
+        assert!(
+            trk_db.abs() <= 0.35,
+            "Track gain mismatch: got {trk_db:.3} dB, expected 0.0 dB"
+        );
+
+        // Malformed-only R128 tag is ignored (falls back to 0 dB offset over header)
+        let mut bad_tags = OpusTags::new("bad-r128");
+        bad_tags.add_comment("R128_TRACK_GAIN", "+256").expect("t");
+        bad_tags.add_comment("R128_TRACK_GAIN", "99999").expect("t");
+        let mut enc2 =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &bad_tags, 48_000, 2, 0).expect("enc");
+        enc2.write_float(&pcm, 24_000).expect("write");
+        let ogg2 = enc2.drain().expect("drain");
+        let mut f_bad = OggOpusFile::open_reader(Cursor::new(ogg2)).expect("open");
+        f_bad.set_gain_offset(GainType::Track, 0).expect("trk");
+        let pcm_bad = decode_all_float(&mut f_bad);
+        let bad_db = 20.0 * (rms_of(&pcm_bad[4800..]) / rms_abs).log10();
+        assert!(bad_db.abs() <= 0.5, "Malformed R128 should be ignored: {bad_db:.3} dB");
+    }
+
+    #[test]
+    fn test_f20_t1_04_soft_clip_overshoot_protection() {
+        let pcm = gen_sine_interleaved(24_000, 2, 48_000, 440.0, 2.0, 0);
+        let tags = OpusTags::new("softclip-test");
+        let mut enc =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("enc");
+        enc.ctl(OpeCtl::SetHeaderGain(1536)).expect("+6 dB");
+        enc.write_float(&pcm, 24_000).expect("write");
+        let ogg = enc.drain().expect("drain");
+
+        let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+        let decoded = decode_all_float(&mut of);
+        assert_eq!(decoded.len() / 2, 24_000);
+        let mut peak = 0.0f32;
+        for &s in &decoded {
+            assert!(s.is_finite(), "non-finite sample after soft-clip");
+            peak = peak.max(s.abs());
+        }
+        assert!(
+            peak <= 1.0005,
+            "soft-clip overshoot exceeded threshold: peak = {peak}"
+        );
+        assert!(peak > 0.8, "signal should remain loud after soft-clip: peak = {peak}");
+    }
+
+    #[test]
+    fn test_f20_t1_05_surround_ambix_and_mono_stereo_downmix() {
+        // 1) Mono -> stereo exact L == R
+        let mono = gen_sine_interleaved(9_600, 1, 48_000, 440.0, 0.4, 0);
+        let tags = OpusTags::new("mono-stereo");
+        let mut enc_m =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 1, 0).expect("enc");
+        enc_m.write_float(&mono, 9_600).expect("write");
+        let ogg_m = enc_m.drain().expect("drain");
+        let mut of_m = OggOpusFile::open_reader(Cursor::new(ogg_m)).expect("open");
+        let st_m = decode_all_stereo(&mut of_m);
+        assert_eq!(st_m.len() / 2, 9_600);
+        for frame in st_m.as_chunks::<2>().0 {
+            assert_eq!(frame[0].to_bits(), frame[1].to_bits(), "mono upmix must have exact L == R");
+        }
+
+        // 2) 5.1 Surround (Family 1, Vorbis order: [FL, FC, FR, RL, RR, LFE])
+        // Segment 0: FL only; Segment 1: FR only; Segment 2: FC only
+        let seg = 14_400usize;
+        let mut pcm51 = vec![0.0f32; seg * 3 * 6];
+        for i in 0..seg {
+            let s = (2.0 * core::f64::consts::PI * 440.0 * (i as f64) / 48_000.0).sin() as f32
+                * 0.35;
+            pcm51[i * 6] = s; // FL
+            pcm51[(seg + i) * 6 + 2] = s; // FR
+            pcm51[(2 * seg + i) * 6 + 1] = s; // FC
+        }
+        let mut enc51 =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 6, 1).expect("5.1 enc");
+        enc51.write_float(&pcm51, seg * 3).expect("write 5.1");
+        let ogg51 = enc51.drain().expect("drain 5.1");
+        let mut of51 = OggOpusFile::open_reader(Cursor::new(ogg51)).expect("open 5.1");
+        let st51 = decode_all_stereo(&mut of51);
+        assert_eq!(st51.len() / 2, seg * 3);
+
+        let split_rms = |start: usize, end: usize| -> (f64, f64) {
+            let mut l = Vec::new();
+            let mut r = Vec::new();
+            for f in start..end {
+                l.push(st51[f * 2]);
+                r.push(st51[f * 2 + 1]);
+            }
+            (rms_of(&l), rms_of(&r))
+        };
+        let (fl_l, fl_r) = split_rms(2400, seg - 2400);
+        let (fr_l, fr_r) = split_rms(seg + 2400, 2 * seg - 2400);
+        let (fc_l, fc_r) = split_rms(2 * seg + 2400, 3 * seg - 2400);
+        assert!(fl_l > fl_r * 3.0, "FL must pan left: L={fl_l}, R={fl_r}");
+        assert!(fr_r > fr_l * 3.0, "FR must pan right: L={fr_l}, R={fr_r}");
+        assert!(fc_l > 0.05 && fc_r > 0.05, "FC must feed both L/R: L={fc_l}, R={fc_r}");
+
+        // 3) Family 3 RFC 8486 §4 Ambisonics (4ch ACN: W, Y, Z, X) — Y-only anti-phase downmix
+        let frames_a = 14_400usize;
+        let mut ambix_y = vec![0.0f32; frames_a * 4];
+        for i in 0..frames_a {
+            let s = (2.0 * core::f64::consts::PI * 440.0 * (i as f64) / 48_000.0).sin() as f32
+                * 0.5;
+            ambix_y[i * 4 + 1] = s; // Y only
+        }
+        let mut enc_a =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 4, 3).expect("ambix enc");
+        enc_a.write_float(&ambix_y, frames_a).expect("write ambix");
+        let ogg_a = enc_a.drain().expect("drain ambix");
+        let mut of_a = OggOpusFile::open_reader(Cursor::new(ogg_a)).expect("open ambix");
+        let st_a = decode_all_stereo(&mut of_a);
+        assert_eq!(st_a.len() / 2, frames_a);
+        let mut la = Vec::new();
+        let mut ra = Vec::new();
+        for f in 2400..(frames_a - 2400) {
+            la.push(st_a[f * 2]);
+            ra.push(st_a[f * 2 + 1]);
+        }
+        let (corr_lr, _) = compute_corr_and_rms(&la, &ra);
+        assert!(
+            corr_lr < -0.5,
+            "Ambix Y-only stereo downmix must be anti-phase: corr={corr_lr}"
+        );
+
+        // 4) Direct unit check: Family 2 with non-diegetic stereo pair (j == 1, 6ch) & Family 255 reject
+        let src6 = [0.4f32, 0.2, 0.0, 0.0, 0.8, -0.6];
+        let mut dst2 = [0.0f32; 2];
+        downmix_to_stereo(&src6, &mut dst2, 1, 6, 2).expect("fam2 6ch");
+        assert!((dst2[0] - (0.25 * 0.6 + 0.5 * 0.8)).abs() < 1e-6);
+        assert!((dst2[1] - (0.25 * 0.2 + 0.5 * (-0.6))).abs() < 1e-6);
+        assert!(matches!(
+            downmix_to_stereo(&src6, &mut dst2, 1, 6, 255),
+            Err(OggOpusError::Unimplemented)
+        ));
+    }
+
+    #[test]
+    fn test_f20_t1_06_single_link_pcm_seek_snr_and_c_opusenc_interop() {
+        let tmp = TempDirGuard::new("f20_t1_06");
+        let wav_path = tmp.join("in3s.wav");
+        let opus_path = tmp.join("c_in3s.opus");
+        let c_dec_path = tmp.join("c_dec3s.wav");
+
+        // Generate 3 s rich stereo signal, encode with C /usr/bin/opusenc.
+        let total = 144_000usize;
+        let mut pcm = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            let t = (i as f64) / 48_000.0;
+            let l = (0.35 * (2.0 * core::f64::consts::PI * (300.0 + 120.0 * t) * t).sin()
+                + 0.2 * (2.0 * core::f64::consts::PI * 880.0 * t).sin()) as f32;
+            let r = (0.35 * (2.0 * core::f64::consts::PI * 550.0 * t).sin()
+                + 0.2 * (2.0 * core::f64::consts::PI * 1100.0 * t).cos()) as f32;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        write_wav_f32(&wav_path, 48_000, 2, &pcm);
+
+        let status = Command::new("/usr/bin/opusenc")
+            .args(["--quiet", "--bitrate", "128", "--title", "C-Seek-Test"])
+            .arg(&wav_path)
+            .arg(&opus_path)
+            .status()
+            .expect("run /usr/bin/opusenc");
+        assert!(status.success(), "C opusenc failed");
+
+        let (_, _, c_dec) = run_opusdec_f32(&opus_path, &c_dec_path);
+        assert_eq!(c_dec.len() / 2, total);
+
+        // Sequential decode with Rust OggOpusFile
+        let mut seq_f =
+            OggOpusFile::open_reader(fs::File::open(&opus_path).expect("open")).expect("open_reader");
+        assert_eq!(seq_f.pcm_total(None).expect("pcm_total"), total as u64);
+        assert_eq!(seq_f.tags(None).expect("tags").get_first_comment("TITLE"), Some("C-Seek-Test"));
+        let full = decode_all_float(&mut seq_f);
+        assert_eq!(full.len() / 2, total);
+        let snr_c = compute_snr_db(&c_dec, &full);
+        assert!(snr_c > 35.0, "Rust vs C opusdec SNR too low: {snr_c:.2} dB");
+
+        // Seek accuracy at all 5 F20-T1-06 targets with partial buffer reads!
+        let mut seek_f =
+            OggOpusFile::open_reader(fs::File::open(&opus_path).expect("open")).expect("open_reader");
+        let targets = [0i64, 4_800, 48_000, 96_000, 130_000];
+        let win = 4_800usize;
+        let mut buf = vec![0.0f32; 512]; // deliberately partial buffer!
+        for &t in &targets {
+            seek_f.pcm_seek(t).expect("pcm_seek");
+            assert_eq!(seek_f.pcm_tell(), t as u64);
+            let mut got = Vec::with_capacity(win * 2);
+            while got.len() < win * 2 {
+                let want = (win * 2 - got.len()).min(buf.len());
+                let n = seek_f.read_float(&mut buf[..want]).expect("read_float");
+                assert!(n > 0, "unexpected EOF at target {t}");
+                got.extend_from_slice(&buf[..n * 2]);
+            }
+            let start = (t as usize) * 2;
+            let snr = compute_snr_db(&full[start..start + win * 2], &got);
+            assert!(
+                snr >= 35.0,
+                "F20-T1-06 seek SNR at {t} too low: {snr:.2} dB (< 35.0 dB)"
+            );
+        }
+
+        // Exact EOF seek returns 0 frames cleanly
+        seek_f.pcm_seek(total as i64).expect("seek to exact EOF");
+        assert_eq!(seek_f.read_float(&mut buf).expect("read at EOF"), 0);
+
+        // raw_seek test
+        let raw_tot = seek_f.raw_total(None).expect("raw_total");
+        seek_f.raw_seek(raw_tot / 2).expect("raw_seek mid");
+        let n_raw = seek_f.read_float(&mut buf).expect("read after raw_seek");
+        assert!(n_raw > 0);
+    }
+
+    #[test]
+    fn test_f20_t1_07_gapless_chaining_exact_probe_and_c_interop() {
+        let tmp = TempDirGuard::new("f20_t1_07");
+        let opus_path = tmp.join("chained.opus");
+        let wav_path = tmp.join("chained.wav");
+
+        let pcm1 = gen_sine_interleaved(24_000, 2, 48_000, 440.0, 0.5, 0);
+        let pcm2 = gen_sine_interleaved(24_000, 2, 48_000, 440.0, 0.5, 24_000);
+
+        let file = fs::File::create(&opus_path).expect("create");
+        let mut tags1 = OpusTags::new("opus-rs-chain-probe");
+        tags1.add_comment("TITLE", "Link1").expect("tag1");
+        let mut enc =
+            OggOpusEncoder::new_writer(file, &tags1, 48_000, 2, 0).expect("new_writer");
+        enc.write_float(&pcm1, 24_000).expect("write link 1");
+
+        let mut tags2 = OpusTags::new("opus-rs-chain-probe");
+        tags2.add_comment("TITLE", "Link2").expect("tag2");
+        enc.continue_new_comments(&tags2)
+            .expect("continue_new_comments");
+        enc.write_float(&pcm2, 24_000).expect("write link 2");
+        enc.drain().expect("drain");
+
+        // Verify 2 streams, distinct serials, EOS on Link 1, BOS on Link 2.
+        let bytes = fs::read(&opus_path).expect("read chained");
+        let pages = extract_all_pages(&bytes);
+        let mut stream_pages: Vec<(u32, Vec<OggPage>)> = Vec::new();
+        for p in pages {
+            if let Some(last) = stream_pages.last_mut() {
+                if last.0 == p.bitstream_serial_number {
+                    last.1.push(p);
+                    continue;
+                }
+            }
+            stream_pages.push((p.bitstream_serial_number, vec![p]));
+        }
+        assert_eq!(stream_pages.len(), 2, "must have 2 logical streams");
+        assert_ne!(stream_pages[0].0, stream_pages[1].0, "serials must differ");
+        assert!(stream_pages[0].1.last().expect("l1").is_eos());
+        assert!(stream_pages[1].1.first().expect("l2").is_bos());
+
+        // C opusinfo & opusdec exact 48,000 frames + seam continuity max_abs_delta <= 0.12
+        let info = run_opusinfo(&opus_path);
+        assert!(info.contains("Link1") && info.contains("Link2"));
+
+        let (rate, ch, decoded) = run_opusdec_f32(&opus_path, &wav_path);
+        assert_eq!((rate, ch), (48_000, 2));
+        assert_eq!(decoded.len() / 2, 48_000);
+
+        let mut max_delta = 0.0f32;
+        for f in 23_950..24_050 {
+            for c in 0..2 {
+                let d = (decoded[(f + 1) * 2 + c] - decoded[f * 2 + c]).abs();
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+        }
+        assert!(
+            max_delta <= 0.12,
+            "Chained seam click exceeded threshold: max_abs_delta={max_delta:.4}"
+        );
+
+        // Also test 3-link chain with decision_delay == 0 via chain_current alias
+        let mut enc0 =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags1, 48_000, 2, 0).expect("enc0");
+        enc0.ctl(OpeCtl::SetDecisionDelay(0)).expect("delay 0");
+        enc0.write_float(&pcm1, 24_000).expect("w1");
+        enc0.chain_current(tags2.clone()).expect("chain2");
+        enc0.write_float(&pcm2, 24_000).expect("w2");
+        let mut tags3 = OpusTags::new("opus-rs-chain-probe");
+        tags3.add_comment("TITLE", "Link3").expect("tag3");
+        enc0.continue_new_comments(&tags3).expect("chain3");
+        enc0.write_float(&pcm1, 24_000).expect("w3");
+        let ogg3 = enc0.drain().expect("drain3");
+        let mut of3 = OggOpusFile::open_reader(Cursor::new(ogg3)).expect("open3");
+        assert_eq!(of3.link_count(), 3);
+        assert_eq!(of3.pcm_total(None).expect("tot3"), 72_000);
+        let dec3 = decode_all_float(&mut of3);
+        assert_eq!(dec3.len() / 2, 72_000);
+    }
+
+    #[test]
+    fn test_t3_30_two_link_chained_pcm_seek() {
+        // 2-link 4s chained stream (96,000 + 96,000 = 192,000 frames)
+        let pcm1 = gen_sine_interleaved(96_000, 2, 48_000, 440.0, 0.45, 0);
+        let pcm2 = gen_sine_interleaved(96_000, 2, 48_000, 660.0, 0.45, 0);
+
+        let mut t1 = OpusTags::new("t3-30");
+        t1.add_comment("TITLE", "L1").expect("t1");
+        let mut t2 = OpusTags::new("t3-30");
+        t2.add_comment("TITLE", "L2").expect("t2");
+
+        let mut enc = OggOpusEncoder::new_writer(Vec::<u8>::new(), &t1, 48_000, 2, 0).expect("enc");
+        enc.ctl(OpeCtl::SetSerialno(701)).expect("s701");
+        enc.write_float(&pcm1, 96_000).expect("w1");
+        enc.continue_new_comments(&t2).expect("chain");
+        enc.ctl(OpeCtl::SetSerialno(702)).expect("s702");
+        enc.write_float(&pcm2, 96_000).expect("w2");
+        let ogg = enc.drain().expect("drain");
+
+        let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+        assert_eq!(of.link_count(), 2);
+        assert_eq!(of.serialno(Some(0)).expect("s0"), 701);
+        assert_eq!(of.serialno(Some(1)).expect("s1"), 702);
+        assert_eq!(of.pcm_total(None).expect("tot"), 192_000);
+        assert_eq!(of.pcm_total(Some(0)).expect("tot0"), 96_000);
+        assert_eq!(of.pcm_total(Some(1)).expect("tot1"), 96_000);
+
+        let full = decode_all_float(&mut of);
+        assert_eq!(full.len() / 2, 192_000);
+
+        for &target in &[36_000i64, 132_000i64] {
+            of.pcm_seek(target).expect("pcm_seek");
+            assert_eq!(of.pcm_tell(), target as u64);
+            let mut got = Vec::new();
+            let mut buf = vec![0.0f32; 512];
+            while got.len() < 960 * 2 {
+                let want = (960 * 2 - got.len()).min(buf.len());
+                let n = of.read_float(&mut buf[..want]).expect("read");
+                assert!(n > 0);
+                got.extend_from_slice(&buf[..n * 2]);
+            }
+            let start = (target as usize) * 2;
+            let (corr, rms) = compute_corr_and_rms(&full[start..start + 960 * 2], &got);
+            assert!(
+                corr > 0.99 && rms < 1e-2,
+                "T3-30 seek mismatch at {target}: corr={corr:.6}, rms={rms:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_f20_t2_edge_cases_short_eos_negative_regression_unseekable_zero_audio_fam255() {
+        let head = OpusHead {
+            version: 1,
+            channels: 2,
+            pre_skip: 312,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+            mapping_family: 0,
+            mapping: ChannelMapping::Family0,
+        };
+        let tags = OpusTags::new("edge");
+        let pcm960 = gen_sine_interleaved(960, 2, 48_000, 440.0, 0.4, 0);
+        let pkt = encode_single_raw_opus_packet(&pcm960, 2);
+
+        // F20-T2-01: Single-page EOS short trim (600 - 312 = 288)
+        let ogg_short =
+            build_synthetic_ogg_opus(100, &head, &tags, &[(vec![pkt.clone()], 600, true)], false);
+        let mut f_short = OggOpusFile::open_reader(Cursor::new(ogg_short)).expect("open short");
+        assert_eq!(f_short.pcm_total(None).expect("tot"), 288);
+        assert_eq!(decode_all_float(&mut f_short).len() / 2, 288);
+
+        // F20-T2-02: Negative duration (eos_gp = 200 < pre_skip = 312) -> 0 frames, no underflow
+        let ogg_neg =
+            build_synthetic_ogg_opus(101, &head, &tags, &[(vec![pkt.clone()], 200, true)], false);
+        let mut f_neg = OggOpusFile::open_reader(Cursor::new(ogg_neg)).expect("open neg");
+        assert_eq!(f_neg.pcm_total(None).expect("tot"), 0);
+        assert_eq!(decode_all_float(&mut f_neg).len(), 0);
+
+        // F20-T2-04: Granule regression (960 -> 2880 -> EOS 1920) -> no crash/underflow
+        let ogg_reg = build_synthetic_ogg_opus(
+            102,
+            &head,
+            &tags,
+            &[
+                (vec![pkt.clone()], 960, false),
+                (vec![pkt.clone(), pkt.clone()], 2880, false),
+                (vec![pkt.clone()], 1920, true),
+            ],
+            false,
+        );
+        let mut f_reg = OggOpusFile::open_reader(Cursor::new(ogg_reg)).expect("open reg");
+        let _ = decode_all_float(&mut f_reg);
+
+        // F20-T2-08: 0-audio-packet EOS link (OpusTags has EOS)
+        let ogg_zero = build_synthetic_ogg_opus(103, &head, &tags, &[], true);
+        let mut f_zero = OggOpusFile::open_reader(Cursor::new(ogg_zero)).expect("open zero");
+        assert_eq!(f_zero.pcm_total(None).expect("tot"), 0);
+        assert_eq!(decode_all_float(&mut f_zero).len(), 0);
+
+        // F20-T2-05: Unseekable NotSeekable + negative/past-EOF InvalidArgument
+        let pcm14k = gen_sine_interleaved(14_400, 2, 48_000, 440.0, 0.3, 0);
+        let mut enc = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("e");
+        enc.write_float(&pcm14k, 14_400).expect("w");
+        let ogg14k = enc.drain().expect("d");
+
+        let mut uf = OggOpusFile::open_unseekable(UnseekableReader(Cursor::new(ogg14k.clone())))
+            .expect("open_unseekable");
+        assert!(!uf.seekable());
+        let err_unseek = uf.pcm_seek(0).expect_err("unseekable must error");
+        let s_unseek = format!("{err_unseek:?}").to_lowercase();
+        assert!(
+            s_unseek.contains("notseek"),
+            "NotSeekable debug mismatch: {s_unseek}"
+        );
+        assert!(matches!(uf.pcm_total(None), Err(OggOpusError::NotSeekable)));
+
+        let mut sf = OggOpusFile::open_reader(Cursor::new(ogg14k)).expect("open_reader");
+        assert!(sf.seekable());
+        let err_neg = sf.pcm_seek(-1).expect_err("negative seek must error");
+        assert!(format!("{err_neg:?}").to_lowercase().contains("inval"));
+        let err_eof = sf
+            .pcm_seek(14_400 + 5_000)
+            .expect_err("past-EOF seek must error");
+        assert!(format!("{err_eof:?}").to_lowercase().contains("inval"));
+
+        // T3-10: Family 255 decode rejected with Unimplemented
+        let pcm4 = gen_sine_interleaved(4_800, 4, 48_000, 440.0, 0.25, 0);
+        let mut enc255 =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 4, 255).expect("enc255");
+        enc255.write_float(&pcm4, 4_800).expect("w255");
+        let ogg255 = enc255.drain().expect("d255");
+        assert!(matches!(
+            OggOpusFile::open_reader(Cursor::new(ogg255)),
+            Err(OggOpusError::Unimplemented)
+        ));
+    }
+
+    #[test]
+    fn test_f19_t1_03_silent_channel_255_exact_zero() {
+        let tags = OpusTags::new("silent255");
+        // 4ch Family 1 with mapping [0, 1, 255, 255] (1 coupled stereo stream + 2 silent channels)
+        let frames = 9_600usize;
+        let mut pcm = vec![0.0f32; frames * 4];
+        for i in 0..frames {
+            let s = (2.0 * core::f64::consts::PI * 440.0 * (i as f64) / 48_000.0).sin() as f32
+                * 0.5;
+            pcm[i * 4] = s;
+            pcm[i * 4 + 1] = -s;
+            pcm[i * 4 + 2] = 0.9; // ignored by silent mapping 255
+            pcm[i * 4 + 3] = -0.9;
+        }
+        let mut enc = OggOpusEncoder::new_with_mapping(
+            Vec::<u8>::new(),
+            &tags,
+            48_000,
+            4,
+            1,
+            1,
+            1,
+            &[0, 1, 255, 255],
+        )
+        .expect("enc silent");
+        enc.write_float(&pcm, frames).expect("write");
+        let ogg = enc.drain().expect("drain");
+
+        let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+        let dec = decode_all_float(&mut of);
+        assert_eq!(dec.len() / 4, frames);
+
+        let mut ch0 = Vec::new();
+        let mut ch1 = Vec::new();
+        let mut peak_silent = 0.0f32;
+        for f in 0..frames {
+            ch0.push(dec[f * 4]);
+            ch1.push(dec[f * 4 + 1]);
+            peak_silent = peak_silent.max(dec[f * 4 + 2].abs()).max(dec[f * 4 + 3].abs());
+        }
+        assert_eq!(peak_silent, 0.0, "silent channel 255 must be exact 0.0");
+        assert!(rms_of(&ch0) > 0.1 && rms_of(&ch1) > 0.1);
+    }
+
+    #[test]
+    fn test_op_hole_recovery_plc_and_unseekable_chaining_channel_change() {
+        // 1) OP_HOLE recovery: corrupt CRC of a middle audio page
+        let tags = OpusTags::new("hole-test");
+        let pcm = gen_sine_interleaved(48_000, 2, 48_000, 440.0, 0.4, 0);
+        let mut enc = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("e");
+        enc.ctl(OpeCtl::SetMuxingDelay(4_800)).expect("delay 100ms");
+        enc.write_float(&pcm, 48_000).expect("w");
+        let mut ogg = enc.drain().expect("d");
+
+        let pages = extract_all_pages(&ogg);
+        assert!(pages.len() >= 6);
+        let mut offset = 0usize;
+        for (idx, p) in pages.iter().enumerate() {
+            if idx == 4 {
+                // Corrupt payload byte to break CRC of page 4
+                let target_byte = offset + p.total_size() - 1;
+                ogg[target_byte] ^= 0xFF;
+                break;
+            }
+            offset += p.total_size();
+        }
+        let mut of_hole = OggOpusFile::open_unseekable(UnseekableReader(Cursor::new(ogg)))
+            .expect("open hole");
+        let dec_hole = decode_all_float(&mut of_hole);
+        assert!(of_hole.holes_seen() > 0, "must record OP_HOLE");
+        assert!(dec_hole.len() / 2 > 20_000, "must recover and decode subsequent pages");
+
+        // 2) PLC (`set_packet_loss_perc(20)`) preserves exact frame count
+        let mut enc_plc =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("e");
+        enc_plc.write_float(&pcm, 48_000).expect("w");
+        let ogg_plc = enc_plc.drain().expect("d");
+        let mut of_plc = OggOpusFile::open_reader(Cursor::new(ogg_plc)).expect("open plc");
+        of_plc.set_packet_loss_seed(12345);
+        of_plc.set_packet_loss_perc(20);
+        let dec_plc = decode_all_float(&mut of_plc);
+        assert_eq!(dec_plc.len() / 2, 48_000, "PLC must preserve exact gapless frame count");
+
+        // 3) Unseekable chaining with channel-count change (1ch -> 2ch, F20-T2-06)
+        let pcm_m = gen_sine_interleaved(9_600, 1, 48_000, 440.0, 0.3, 0);
+        let pcm_s = gen_sine_interleaved(9_600, 2, 48_000, 660.0, 0.3, 0);
+        let mut em = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 1, 0).expect("em");
+        em.ctl(OpeCtl::SetSerialno(501)).expect("s501");
+        em.write_float(&pcm_m, 9_600).expect("wm");
+        let mut cat = em.drain().expect("dm");
+        let mut es = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("es");
+        es.ctl(OpeCtl::SetSerialno(502)).expect("s502");
+        es.write_float(&pcm_s, 9_600).expect("ws");
+        cat.extend_from_slice(&es.drain().expect("ds"));
+
+        let mut of_cat = OggOpusFile::open_unseekable(UnseekableReader(Cursor::new(cat)))
+            .expect("open cat");
+        let st_cat = decode_all_stereo(&mut of_cat);
+        assert_eq!(st_cat.len() / 2, 19_200);
+        assert_eq!(of_cat.current_link(), 1);
+    }
+
+    #[test]
+    fn test_pull_callback_packet_ranges_and_i16_modes() {
+        let tags = OpusTags::new("modes-test");
+        let pcm_f = gen_sine_interleaved(19_200, 2, 48_000, 440.0, 0.4, 0);
+        let pcm_i16: Vec<i16> = pcm_f.iter().map(|&x| (x * 32767.0) as i16).collect();
+
+        // 1) Pull mode + packet callback recording (final_range parity with decoder!)
+        let enc_ranges: Arc<Mutex<Vec<(usize, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let enc_ranges_cb = Arc::clone(&enc_ranges);
+        let mut pull = OggOpusEncoder::new_pull(&tags, 48_000, 2, 0).expect("new_pull");
+        pull.set_packet_callback(move |pkt, rng, is_hdr| {
+            if !is_hdr {
+                enc_ranges_cb.lock().expect("lock").push((pkt.len(), rng));
+            }
+        });
+        pull.write_i16(&pcm_i16, 19_200).expect("write_i16");
+        pull.finish().expect("finish");
+
+        let mut pulled_bytes = Vec::new();
+        while let Some(page) = pull.get_page(false).expect("get_page") {
+            pulled_bytes.extend_from_slice(&page);
+        }
+        assert!(!pulled_bytes.is_empty());
+
+        let mut of = OggOpusFile::open_reader(Cursor::new(pulled_bytes)).expect("open pull");
+        of.set_record_packet_ranges(true);
+        let dec = decode_all_float(&mut of);
+        assert_eq!(dec.len() / 2, 19_200);
+        let dec_ranges = of.take_packet_ranges();
+        let recorded_enc = enc_ranges.lock().expect("lock").clone();
+        assert!(!recorded_enc.is_empty());
+        assert_eq!(
+            recorded_enc, dec_ranges,
+            "encoder and decoder (packet_len, final_range) must match bit-for-bit"
+        );
+        assert_eq!(of.last_final_range(), dec_ranges.last().expect("last").1);
+
+        // 2) Callback mode
+        let out_cb: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let closed_flag: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let out_cb_w = Arc::clone(&out_cb);
+        let closed_cb = Arc::clone(&closed_flag);
+        let mut cb_enc = OggOpusEncoder::new_callbacks(
+            move |chunk| {
+                out_cb_w.lock().expect("lock").extend_from_slice(chunk);
+                Ok(())
+            },
+            move || {
+                *closed_cb.lock().expect("lock") = true;
+                Ok(())
+            },
+            &tags,
+            48_000,
+            2,
+            0,
+        )
+        .expect("new_callbacks");
+        cb_enc.write_float(&pcm_f, 19_200).expect("write");
+        cb_enc.drain_callbacks().expect("drain_callbacks");
+        assert!(*closed_flag.lock().expect("lock"));
+        let of_cb =
+            OggOpusFile::open_reader(Cursor::new(out_cb.lock().expect("lock").clone())).expect("open");
+        assert_eq!(of_cb.pcm_total(None).expect("tot"), 19_200);
+    }
+
+    #[test]
+    fn test_multirate_resampling_and_all_5_families_c_interop() {
+        let tmp = TempDirGuard::new("rates_and_families");
+        let tags = OpusTags::new("multirate-test");
+
+        // Direct resampler sanity (oversampled path den_rate > 1024 at 48001 Hz)
+        let mut r_odd = SincResampler::new(1, 48_001, 48_000).expect("48001 resampler");
+        let odd_in = gen_sine_interleaved(4_800, 1, 48_001, 1000.0, 0.5, 0);
+        let mut odd_out = Vec::new();
+        r_odd.process_interleaved(&odd_in, &mut odd_out).expect("proc");
+        r_odd.flush_with_tail(&[], &mut odd_out).expect("flush");
+        assert!(odd_out.len() >= 4_790);
+
+        // Multi-rate encoding -> C opusinfo exit 0 + exact duration + SNR
+        for &rate in &[8_000u32, 16_000, 44_100, 96_000] {
+            let in_frames = (rate / 2) as usize; // exact 0.5 s -> 24,000 frames @ 48 kHz
+            let pcm = gen_sine_interleaved(in_frames, 2, rate, 1000.0, 0.45, 0);
+            let mut enc =
+                OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, rate, 2, 0).expect("enc rate");
+            enc.write_float(&pcm, in_frames).expect("write");
+            let ogg = enc.drain().expect("drain");
+
+            let opus_p = tmp.join(&format!("rate_{rate}.opus"));
+            fs::write(&opus_p, &ogg).expect("write file");
+            let _ = run_opusinfo(&opus_p);
+
+            let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+            assert_eq!(of.head(None).expect("head").input_sample_rate, rate);
+            assert_eq!(of.pcm_total(None).expect("tot"), 24_000);
+            let dec = decode_all_float(&mut of);
+            assert_eq!(dec.len() / 2, 24_000);
+            let reference = gen_sine_interleaved(24_000, 2, 48_000, 1000.0, 0.45, 0);
+            let snr = compute_snr_db(&reference[4800..19_200], &dec[4800..19_200]);
+            let min_snr = if rate == 8_000 { 14.0 } else { 20.0 };
+            assert!(
+                snr >= min_snr,
+                "Resampled {rate} Hz SNR too low: {snr:.2} dB (< {min_snr:.1} dB)"
+            );
+        }
+
+        // All 5 mapping families (0, 1, 2, 3, 255) -> C opusinfo exit 0
+        // System opusdec (opus-tools 0.2 / libopusfile 0.12) decodes Families 0 and 1;
+        // Rust OggOpusFile decodes Families 0, 1, 2, and 3 (RFC 8486 Ambisonics + Projection).
+        let family_cases: &[(u8, u8, &str)] = &[
+            (0, 1, "fam0_mono"),
+            (0, 2, "fam0_stereo"),
+            (1, 6, "fam1_51"),
+            (1, 8, "fam1_71"),
+            (2, 4, "fam2_ambix4"),
+            (3, 4, "fam3_proj4"),
+            (3, 9, "fam3_proj9"),
+            (255, 6, "fam255_disc6"),
+        ];
+        for &(fam, ch, name) in family_cases {
+            let pcm = gen_sine_interleaved(9_600, usize::from(ch), 48_000, 440.0, 0.25, 0);
+            let mut enc =
+                OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, ch, fam).expect(name);
+            enc.write_float(&pcm, 9_600).expect("write");
+            let ogg = enc.drain().expect("drain");
+
+            let opus_p = tmp.join(&format!("{name}.opus"));
+            fs::write(&opus_p, &ogg).expect("write");
+            let _ = run_opusinfo(&opus_p);
+
+            if fam <= 1 {
+                let wav_p = tmp.join(&format!("{name}.wav"));
+                let (_, dec_ch, dec_c) = run_opusdec_f32(&opus_p, &wav_p);
+                assert_eq!(dec_ch, u16::from(ch));
+                assert_eq!(dec_c.len() / usize::from(ch), 9_600);
+            }
+
+            if fam != 255 {
+                let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("rust open");
+                let dec = decode_all_float(&mut of);
+                assert_eq!(dec.len() / usize::from(ch), 9_600);
+                // Verify W / channel 0 waveform fidelity (correlation >= 0.85)
+                let stride = usize::from(ch);
+                let ref_ch0: Vec<f32> = pcm[2400 * stride..7200 * stride]
+                    .iter()
+                    .step_by(stride)
+                    .copied()
+                    .collect();
+                let dec_ch0: Vec<f32> = dec[2400 * stride..7200 * stride]
+                    .iter()
+                    .step_by(stride)
+                    .copied()
+                    .collect();
+                let (corr, _) = compute_corr_and_rms(&ref_ch0, &dec_ch0);
+                assert!(
+                    corr >= 0.85,
+                    "{name}: channel 0 correlation too low: {corr:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_hard_cbr_all_9_framesizes_max_delay_padding_ctls_and_toolate() {
+        let tmp = TempDirGuard::new("ctls");
+        let tags = OpusTags::new("ctl-test");
+        let pcm = gen_sine_interleaved(28_800, 2, 48_000, 440.0, 0.35, 0);
+
+        // 1) Hard-CBR constant packet sizes + opusinfo `(hard-CBR)` + comment padding 2048
+        let mut enc_cbr =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("cbr");
+        enc_cbr.ctl(OpeCtl::SetBitrate(64_000)).expect("br");
+        enc_cbr.ctl(OpeCtl::SetVbr(0)).expect("hard-cbr");
+        enc_cbr.ctl(OpeCtl::SetCommentPadding(2048)).expect("pad");
+        enc_cbr.ctl(OpeCtl::SetSerialno(9999)).expect("serial");
+        assert_eq!(enc_cbr.ctl(OpeCtl::GetSerialno).expect("get s"), 9999);
+        assert_eq!(enc_cbr.ctl(OpeCtl::GetCommentPadding).expect("get p"), 2048);
+        assert_eq!(enc_cbr.ctl(OpeCtl::GetNbStreams).expect("ns"), 1);
+        assert_eq!(enc_cbr.ctl(OpeCtl::GetNbCoupledStreams).expect("nc"), 1);
+
+        // TooLate after flush_header()
+        enc_cbr.flush_header().expect("flush_header");
+        assert!(matches!(
+            enc_cbr.ctl(OpeCtl::SetSerialno(1234)),
+            Err(OggOpusError::TooLate)
+        ));
+        assert!(matches!(
+            enc_cbr.ctl(OpeCtl::SetCommentPadding(64)),
+            Err(OggOpusError::TooLate)
+        ));
+        assert!(matches!(
+            enc_cbr.ctl(OpeCtl::SetHeaderGain(100)),
+            Err(OggOpusError::TooLate)
+        ));
+        assert!(matches!(
+            enc_cbr.ctl(OpeCtl::SetApplication(OPUS_APPLICATION_AUDIO)),
+            Err(OggOpusError::TooLate)
+        ));
+
+        let pkt_lens: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+        let pkt_lens_cb = Arc::clone(&pkt_lens);
+        enc_cbr.set_packet_callback(move |pkt, _, is_hdr| {
+            if !is_hdr {
+                pkt_lens_cb.lock().expect("lock").push(pkt.len());
+            }
+        });
+        enc_cbr.write_float(&pcm, 28_800).expect("w");
+        let ogg_cbr = enc_cbr.drain().expect("d");
+        let lens = pkt_lens.lock().expect("lock").clone();
+        assert!(lens.len() >= 10);
+        let first_len = lens[0];
+        for &l in &lens[..lens.len() - 1] {
+            assert_eq!(l, first_len, "hard-CBR non-final packets must have equal size");
+        }
+        let cbr_path = tmp.join("cbr.opus");
+        fs::write(&cbr_path, &ogg_cbr).expect("write cbr");
+        let info_cbr = run_opusinfo(&cbr_path);
+        assert!(
+            info_cbr.contains("hard-CBR"),
+            "opusinfo should detect hard-CBR:\n{info_cbr}"
+        );
+
+        // 2) All 9 Opus frame durations (2.5..=120 ms)
+        let frame_cases = [
+            (OPUS_FRAMESIZE_2_5_MS, 120usize),
+            (OPUS_FRAMESIZE_5_MS, 240),
+            (OPUS_FRAMESIZE_10_MS, 480),
+            (OPUS_FRAMESIZE_20_MS, 960),
+            (OPUS_FRAMESIZE_40_MS, 1920),
+            (OPUS_FRAMESIZE_60_MS, 2880),
+            (OPUS_FRAMESIZE_80_MS, 3840),
+            (OPUS_FRAMESIZE_100_MS, 4800),
+            (OPUS_FRAMESIZE_120_MS, 5760),
+        ];
+        for (ctl_val, expected_samples) in frame_cases {
+            let mut enc =
+                OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("enc");
+            enc.ctl(OpeCtl::SetExpertFrameDuration(ctl_val))
+                .expect("set framesize");
+            assert_eq!(
+                enc.ctl(OpeCtl::GetExpertFrameDuration).expect("get fs"),
+                ctl_val
+            );
+            let saw_samples: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+            let saw_cb = Arc::clone(&saw_samples);
+            enc.set_packet_callback(move |pkt, _, is_hdr| {
+                if !is_hdr {
+                    let n = opus_packet_get_nb_samples(pkt, pkt.len(), 48_000).expect("nb_samples");
+                    saw_cb.lock().expect("lock").push(n);
+                }
+            });
+            enc.write_float(&pcm, 28_800).expect("w");
+            let ogg = enc.drain().expect("d");
+            let durations = saw_samples.lock().expect("lock").clone();
+            assert!(!durations.is_empty());
+            for &d in &durations {
+                assert_eq!(d, expected_samples, "packet duration mismatch for ctl {ctl_val}");
+            }
+            let of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+            assert_eq!(of.pcm_total(None).expect("tot"), 28_800);
+        }
+
+        // 3) max_ogg_delay = 4800 (100 ms) & max_ogg_delay = 0 (1 packet/page) + ctl_int per-stream
+        let mut enc_md =
+            OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 6, 1).expect("5.1");
+        enc_md.ctl_int(None, 14002, 4_800).expect("max delay 4800");
+        enc_md.ctl_int(None, 4016, 1).expect("dtx");
+        enc_md.ctl_int(Some(0), 4010, 5).expect("stream 0 complexity 5");
+        enc_md.ctl_int(Some(3), 4002, 16_000).expect("stream 3 bitrate 16k");
+        let pcm51 = gen_sine_interleaved(28_800, 6, 48_000, 440.0, 0.25, 0);
+        enc_md.write_float(&pcm51, 28_800).expect("w51");
+        let ogg_md = enc_md.drain().expect("d51");
+        let pages_md = extract_all_pages(&ogg_md);
+        let mut prev_gp = 0i64;
+        for p in pages_md.iter().skip(2) {
+            if p.granule_position >= 0 {
+                assert!(
+                    p.granule_position - prev_gp <= 6_720,
+                    "max_ogg_delay exceeded: delta={}",
+                    p.granule_position - prev_gp
+                );
+                prev_gp = p.granule_position;
+            }
+        }
+    }
+
+    #[test]
+    fn test_m5c_raw_seek_extreme_granule_no_underflow() {
+        let head = OpusHead {
+            version: 1,
+            channels: 2,
+            pre_skip: 2_000,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+            mapping_family: 0,
+            mapping: ChannelMapping::Family0,
+        };
+        let tags = OpusTags::new("raw-seek-repro");
+        let pkt20ms = vec![0xFC, 0xFF, 0xFE];
+
+        // Reproducer 1 (Bug 1): pre_skip=2000, Page 2 gp=i64::MAX, Page 3 (EOS) gp=0.
+        // Previously `0i64 - (i64::MAX - 960) - 2000` panicked in debug / wrapped in release.
+        let stream = build_synthetic_ogg_opus(
+            42,
+            &head,
+            &tags,
+            &[
+                (vec![pkt20ms.clone()], i64::MAX, false),
+                (vec![pkt20ms.clone()], 0, true),
+            ],
+            false,
+        );
+        let pages = extract_all_pages(&stream);
+        assert_eq!(pages.len(), 4);
+        let p3_offset = (pages[0].total_size() + pages[1].total_size() + pages[2].total_size()) as u64;
+
+        let mut of = OggOpusFile::open_reader(Cursor::new(&stream)).expect("open crafted stream");
+        of.raw_seek(p3_offset).expect("raw_seek must not panic or underflow");
+        assert_eq!(of.pcm_tell(), 0);
+
+        // Extreme pcm_seek boundary check on the same extreme-granule stream:
+        // `pcm_start + pre_skip > i64::MAX` returns `Err(BadTimestamp)` without panicking,
+        // and out-of-range targets (`i64::MIN`, `i64::MAX`, `-1`) return `Err(InvalidArgument)`.
+        assert!(matches!(of.pcm_seek(-1), Err(OggOpusError::InvalidArgument)));
+        assert!(matches!(
+            of.pcm_seek(i64::MIN),
+            Err(OggOpusError::InvalidArgument)
+        ));
+        assert!(matches!(
+            of.pcm_seek(i64::MAX),
+            Err(OggOpusError::InvalidArgument)
+        ));
+        assert!(matches!(
+            of.pcm_seek(0),
+            Err(OggOpusError::BadTimestamp)
+        ));
+
+        // Reproducer 2: raw_seek landing on an early audio page with gp < pcm_start + pre_skip
+        // must preserve the remaining pre-skip rather than resetting it to 0.
+        let pkt_real = encode_single_raw_opus_packet(&vec![0.0f32; 960 * 2], 2);
+        let stream_early = build_synthetic_ogg_opus(
+            43,
+            &head,
+            &tags,
+            &[
+                (vec![pkt_real.clone()], 960, false),
+                (vec![pkt_real.clone(), pkt_real.clone()], 2_880, false),
+                (vec![pkt_real], 3_840, true),
+            ],
+            false,
+        );
+        let pages_early = extract_all_pages(&stream_early);
+        assert_eq!(pages_early.len(), 5);
+        let p1_mid = (pages_early[0].total_size() + 1) as u64;
+        let mut of_early = OggOpusFile::open_reader(Cursor::new(&stream_early)).expect("open early");
+        assert_eq!(of_early.pcm_total(None).expect("tot"), 3_840 - 2_000);
+        // raw_seek(data_offset + 1) skips Page 2 (gp=960) and syncs onto Page 3 (gp=2880) -> local_pcm = 880.
+        let p2_start = (pages_early[0].total_size() + pages_early[1].total_size()) as u64;
+        of_early.raw_seek(p2_start + 1).expect("raw_seek p2+1");
+        assert_eq!(of_early.pcm_tell(), 2_880 - 2_000);
+        let rem = decode_all_float(&mut of_early);
+        assert_eq!(rem.len() / 2, 3_840 - 2_880);
+        // Seeking before data_offset clamps to data_offset with full pre_skip intact.
+        of_early.raw_seek(p1_mid).expect("raw_seek p1_mid");
+        assert_eq!(of_early.pcm_tell(), 0);
+        let full = decode_all_float(&mut of_early);
+        assert_eq!(full.len() / 2, 3_840 - 2_000);
+
+        // Land directly on Page 3 (gp = 1920 < pre_skip = 2000): remaining_pre_skip must be 80.
+        let stream_early2 = build_synthetic_ogg_opus(
+            44,
+            &head,
+            &tags,
+            &[
+                (vec![pkt20ms.clone()], 960, false),
+                (vec![pkt20ms.clone()], 1_920, false),
+                (vec![pkt20ms.clone(), pkt20ms], 3_840, true),
+            ],
+            false,
+        );
+        let pages_early2 = extract_all_pages(&stream_early2);
+        let p2_start2 = (pages_early2[0].total_size() + pages_early2[1].total_size()) as u64;
+        let mut of_early2 =
+            OggOpusFile::open_reader(Cursor::new(&stream_early2)).expect("open early2");
+        of_early2.raw_seek(p2_start2 + 1).expect("raw_seek p3");
+        assert_eq!(of_early2.pcm_tell(), 0);
+        let emitted = decode_all_float(&mut of_early2);
+        assert_eq!(emitted.len() / 2, 3_840 - 2_000);
+    }
+
+    #[test]
+    fn test_m5c_fill_pcm_buf_oom_amplification_guard() {
+        // Test both 16-channel (order 3) and 227-channel (order 14 + non-diegetic stereo)
+        // Family 2 streams with a tiny single audio page holding 255 bogus [0xFB, 0x06] packets
+        // whose TOC claims 120 ms (5,760 samples) each (~1.33 GB naive allocation for 227ch).
+        for ch in [16u8, 227u8] {
+            let head = OpusHead {
+                version: 1,
+                channels: ch,
+                pre_skip: 0,
+                input_sample_rate: 48_000,
+                output_gain: 0,
+                mapping_family: 2,
+                mapping: ChannelMapping::Family2 {
+                    stream_count: ch,
+                    coupled_count: 0,
+                    mapping: (0..ch).collect(),
+                },
+            };
+            let tags = OpusTags::new("anti-oom-repro");
+            let bogus_pkts = vec![vec![0xFB, 0x06]; 255];
+            let stream = build_synthetic_ogg_opus(
+                99 + u32::from(ch),
+                &head,
+                &tags,
+                &[(bogus_pkts, 255 * 5_760, true)],
+                false,
+            );
+            assert!(
+                stream.len() < 2_048,
+                "crafted amplification stream should stay compact: {} bytes",
+                stream.len()
+            );
+
+            let mut of =
+                OggOpusFile::open_reader(Cursor::new(&stream)).expect("open crafted family2");
+            let mut out = vec![0.0f32; usize::from(ch) * 960];
+            let res = of.read_float(&mut out);
+            assert!(
+                matches!(res, Err(OggOpusError::Opus(_))),
+                "crafted bogus 255-packet {ch}ch page must fail cleanly on packet 0, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m5c_encoder_write_float_non_finite_sanitized() {
+        for sample_rate in [48_000u32, 44_100u32] {
+            let frames = (sample_rate as usize) / 2; // 0.5 s
+            let mut pcm = gen_sine_interleaved(frames, 2, sample_rate, 440.0, 0.3, 0);
+            // Inject NaN, +Inf, -Inf, and extreme finite f32::MAX / f32::MIN at start, middle, and end.
+            pcm[0] = f32::NAN;
+            pcm[1] = f32::INFINITY;
+            pcm[2] = f32::MAX;
+            pcm[3] = f32::MIN;
+            let mid = (frames / 2) * 2;
+            pcm[mid] = f32::NEG_INFINITY;
+            pcm[mid + 1] = f32::NAN;
+            let last = pcm.len() - 2;
+            pcm[last] = f32::INFINITY;
+            pcm[last + 1] = f32::NEG_INFINITY;
+
+            let tags = OpusTags::new("non-finite-repro");
+            let mut enc = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, sample_rate, 2, 0)
+                .expect("enc");
+            enc.write_float(&pcm, frames)
+                .expect("write_float must sanitize non-finite samples without panic");
+            let ogg = enc.drain().expect("drain");
+
+            let mut of = OggOpusFile::open_reader(Cursor::new(ogg)).expect("open");
+            let expected_frames = of.pcm_total(None).expect("pcm_total") as usize;
+            assert!(expected_frames > 0);
+            let decoded = decode_all_float(&mut of);
+            assert_eq!(decoded.len(), expected_frames * 2);
+            assert!(
+                decoded.iter().all(|s| s.is_finite()),
+                "all decoded samples at {sample_rate} Hz must be finite"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m5c_seek_preroll_ignores_packet_loss_and_ranges() {
+        let frames = 96_000usize; // 2.0 s stereo
+        let pcm = gen_sine_interleaved(frames, 2, 48_000, 440.0, 0.35, 0);
+        let tags = OpusTags::new("seek-preroll-isolation");
+        let mut enc = OggOpusEncoder::new_writer(Vec::<u8>::new(), &tags, 48_000, 2, 0).expect("e");
+        enc.ctl(OpeCtl::SetBitrate(96_000)).expect("br");
+        // Use 100 ms Ogg pages so pcm_seek exercises multi-page pre-roll and subsequent pages
+        // are decoded immediately during post-seek reads.
+        enc.ctl(OpeCtl::SetMuxingDelay(4_800)).expect("delay");
+        enc.write_float(&pcm, frames).expect("w");
+        let ogg = enc.drain().expect("d");
+
+        // Reference sequential decode without packet loss.
+        let mut of_ref = OggOpusFile::open_reader(Cursor::new(&ogg)).expect("open ref");
+        let ref_pcm = decode_all_float(&mut of_ref);
+        assert_eq!(ref_pcm.len(), frames * 2);
+
+        // Seekable decoder with 100% simulated packet loss AND packet range recording enabled.
+        // Because loss is 100%, any failure to isolate pre-roll would drop every pre-roll packet.
+        let mut of = OggOpusFile::open_reader(Cursor::new(&ogg)).expect("open seek");
+        of.set_packet_loss_perc(100);
+        of.set_packet_loss_seed(0x1234_5678_9ABC_DEF0);
+        of.set_record_packet_ranges(true);
+
+        let target = 48_000usize;
+        of.pcm_seek(target as i64).expect("pcm_seek");
+        assert!(
+            of.take_packet_ranges().is_empty(),
+            "pcm_seek pre-roll must not pollute packet_ranges"
+        );
+
+        // Disable packet loss after seeking to verify pre-roll itself converged cleanly
+        // without dropping packets during pcm_seek, and read past the buffered page so
+        // normal post-seek decoding records packet_ranges.
+        of.set_packet_loss_perc(0);
+        let mut chunk = vec![0.0f32; 4_800 * 2];
+        let mut got = Vec::new();
+        while got.len() < 14_400 * 2 {
+            let n = of.read_float(&mut chunk).expect("read after seek");
+            assert!(n > 0);
+            let need = (14_400 * 2 - got.len()).min(n * 2);
+            got.extend_from_slice(&chunk[..need]);
+        }
+        let snr = compute_snr_db(&ref_pcm[target * 2..(target + 4_800) * 2], &got[..4_800 * 2]);
+        assert!(
+            snr >= 35.0,
+            "seek pre-roll convergence degraded under packet_loss_perc=100: SNR={snr:.2} dB"
+        );
+        assert!(
+            !of.take_packet_ranges().is_empty(),
+            "normal post-seek decode must still record packet ranges"
+        );
+
+        // Also verify raw_seek does not pollute packet_ranges.
+        of.set_packet_loss_perc(100);
+        let mid_byte = (ogg.len() / 2) as u64;
+        of.raw_seek(mid_byte).expect("raw_seek");
+        assert!(
+            of.take_packet_ranges().is_empty(),
+            "raw_seek sync decode must not pollute packet_ranges"
+        );
+    }
 }
 

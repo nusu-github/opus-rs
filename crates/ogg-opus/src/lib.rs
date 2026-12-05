@@ -17,7 +17,6 @@
 
 #[cfg(not(verus_keep_ghost))]
 use core::fmt;
-use std::marker::PhantomData;
 
 #[cfg(verus_keep_ghost)]
 #[allow(unused_imports)]
@@ -33,6 +32,15 @@ pub mod head;
 pub mod picture;
 pub mod seek;
 pub mod tags;
+
+#[cfg(not(verus_keep_ghost))]
+pub mod downmix;
+#[cfg(not(verus_keep_ghost))]
+pub mod encoder;
+#[cfg(not(verus_keep_ghost))]
+pub mod file;
+#[cfg(not(verus_keep_ghost))]
+pub mod resampler;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests;
@@ -80,7 +88,7 @@ impl fmt::Display for OggOpusError {
             Self::InvalidArgument => f.write_str("invalid argument"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Unimplemented => {
-                f.write_str("ogg-opus operation unimplemented (scheduled for M5c)")
+                f.write_str("unsupported or unimplemented Ogg Opus feature")
             }
         }
     }
@@ -143,6 +151,23 @@ pub use crate::tags::{
     serialize_tags_raw, verified_tags_roundtrip, OpusTags, RawOpusTags, OPUS_TAGS_MAGIC,
 };
 
+#[cfg(not(verus_keep_ghost))]
+pub use crate::downmix::downmix_to_stereo;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::encoder::{
+    CallbackSink, OggOpusEncoder, PullSink, OPUS_APPLICATION_AUDIO,
+    OPUS_APPLICATION_RESTRICTED_LOWDELAY, OPUS_APPLICATION_VOIP, OPUS_AUTO,
+    OPUS_BANDWIDTH_FULLBAND, OPUS_BANDWIDTH_MEDIUMBAND, OPUS_BANDWIDTH_NARROWBAND,
+    OPUS_BANDWIDTH_SUPERWIDEBAND, OPUS_BANDWIDTH_WIDEBAND, OPUS_BITRATE_MAX,
+    OPUS_FRAMESIZE_100_MS, OPUS_FRAMESIZE_10_MS, OPUS_FRAMESIZE_120_MS, OPUS_FRAMESIZE_20_MS,
+    OPUS_FRAMESIZE_2_5_MS, OPUS_FRAMESIZE_40_MS, OPUS_FRAMESIZE_5_MS, OPUS_FRAMESIZE_60_MS,
+    OPUS_FRAMESIZE_80_MS, OPUS_FRAMESIZE_ARG, OPUS_SIGNAL_MUSIC, OPUS_SIGNAL_VOICE,
+};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::file::OggOpusFile;
+#[cfg(not(verus_keep_ghost))]
+pub use crate::resampler::SincResampler;
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpeCtl {
@@ -156,6 +181,44 @@ pub enum OpeCtl {
     SetHeaderGain(i16),
     GetNbStreams,
     GetNbCoupledStreams,
+    GetSerialno,
+    GetHeaderGain,
+    SetApplication(i32),
+    GetApplication,
+    SetBitrate(i32),
+    GetBitrate,
+    SetMaxBandwidth(i32),
+    GetMaxBandwidth,
+    SetBandwidth(i32),
+    GetBandwidth,
+    SetVbr(i32),
+    GetVbr,
+    SetVbrConstraint(i32),
+    GetVbrConstraint,
+    SetComplexity(i32),
+    GetComplexity,
+    SetSignal(i32),
+    GetSignal,
+    SetForceChannels(i32),
+    GetForceChannels,
+    SetInbandFec(i32),
+    GetInbandFec,
+    SetPacketLossPerc(i32),
+    GetPacketLossPerc,
+    SetDtx(i32),
+    GetDtx,
+    SetLsbDepth(i32),
+    GetLsbDepth,
+    SetExpertFrameDuration(i32),
+    GetExpertFrameDuration,
+    SetPredictionDisabled(i32),
+    GetPredictionDisabled,
+    SetPhaseInversionDisabled(i32),
+    GetPhaseInversionDisabled,
+    GetFinalRange,
+    GetLookahead,
+    SetRawCtl(i32, i32),
+    GetRawCtl(i32),
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -165,80 +228,4 @@ pub enum GainType {
     Album,
     Track,
     Absolute,
-}
-
-#[derive(Debug)]
-pub struct OggOpusEncoder<W> {
-    _writer: PhantomData<W>,
-}
-
-impl<W> OggOpusEncoder<W> {
-    pub fn new(
-        _writer: W,
-        _sample_rate: u32,
-        _channels: u8,
-        _family: u8,
-        _tags: OpusTags,
-    ) -> Result<Self, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn write_float(&mut self, _pcm: &[f32]) -> Result<(), OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn write_i16(&mut self, _pcm: &[i16]) -> Result<(), OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn ctl(&mut self, _req: OpeCtl) -> Result<i32, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn chain_current(&mut self, _tags: OpusTags) -> Result<(), OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn drain(self) -> Result<W, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct OggOpusFile<R> {
-    _reader: PhantomData<R>,
-}
-
-impl<R> OggOpusFile<R> {
-    pub fn open(_reader: R) -> Result<Self, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn head(&self, _link_index: Option<usize>) -> Result<&OpusHead, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn tags(&self, _link_index: Option<usize>) -> Result<&OpusTags, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn set_gain_offset(
-        &mut self,
-        _gain_type: GainType,
-        _offset_q8: i32,
-    ) -> Result<(), OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn pcm_seek(&mut self, _pcm_offset: u64) -> Result<(), OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn read_float(&mut self, _pcm: &mut [f32]) -> Result<usize, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
-
-    pub fn read_float_stereo(&mut self, _pcm: &mut [f32]) -> Result<usize, OggOpusError> {
-        Err(OggOpusError::Unimplemented)
-    }
 }
