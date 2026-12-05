@@ -1,0 +1,29 @@
+[package]
+name = "opus-tools"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust opus-tools CLI suite (opusenc, opusdec, opusinfo, opusrtp)"
+
+[dependencies]
+opus-rs = { path = "../../rust" }
+ogg-core = { path = "../ogg-core" }
+ogg-opus = { path = "../ogg-opus" }
+opus-rtp = { path = "../opus-rtp" }
+opus-dsp-util = { path = "../opus-dsp-util" }
+
+[[bin]]
+name = "opusenc"
+path = "src/bin/opusenc.rs"
+
+[[bin]]
+name = "opusdec"
+path = "src/bin/opusdec.rs"
+
+[[bin]]
+name = "opusinfo"
+path = "src/bin/opusinfo.rs"
+
+[[bin]]
+name = "opusrtp"
+path = "src/bin/opusrtp.rs"

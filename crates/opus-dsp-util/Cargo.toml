@@ -1,0 +1,8 @@
+[package]
+name = "opus-dsp-util"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust resampler, surround/ambix downmixer, 4th-order TPDF dither, and WAV/AIFF/FLAC/raw audio I/O"
+
+[dependencies]

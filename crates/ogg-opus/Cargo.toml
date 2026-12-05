@@ -1,0 +1,13 @@
+[package]
+name = "ogg-opus"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust RFC 7845/8486 Ogg Opus container, muxer (libopusenc eq.), and demuxer/seeker (opusfile eq.)"
+
+[dependencies]
+ogg-core = { path = "../ogg-core" }
+opus-rs = { path = "../../rust" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

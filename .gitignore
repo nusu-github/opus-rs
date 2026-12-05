@@ -89,3 +89,24 @@ src/x64
 .vs/
 .vscode/
 CMakeSettings.json
+
+# Rust build outputs and local C reference artifacts
+/target/
+/build-cloud/
+/build-reference/
+/rust/math/target/
+
+# Python helper caches
+__pycache__/
+*.pyc
+
+# Teamwork agent metadata
+.agents/
+
+# Lean 4 / Lake build caches and artifacts
+proofs/lean/.lake/
+*.olean
+
+# Temporary logs and scratch outputs
+tmp.out
+logs_*.txt

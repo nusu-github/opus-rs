@@ -1,0 +1,11 @@
+[package]
+name = "ogg-core"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust RFC 3533 Ogg page framing, CRC32, lacing, and stream sync (Verus Q1 verified)"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

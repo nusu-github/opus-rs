@@ -1,0 +1,177 @@
+[package]
+name = "opus-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Safe Rust port of the Opus audio codec"
+repository = "https://github.com/nusu-github/opus-rs"
+license = "BSD-3-Clause AND MIT"
+build = false
+autoexamples = false
+autobins = false
+autotests = false
+
+[lib]
+name = "opus_rs"
+path = "src/lib.rs"
+
+[features]
+default = []
+osce = []
+fixed_point = []
+force-scalar = []
+simd = []
+c-abi = []
+enable_res24 = ["fixed_point"]
+deep_plc = ["dred"]
+deep_plc_weights = ["deep_plc", "dep:mousiki-deep-plc-weights", "mousiki-deep-plc-weights/embed"]
+deep_plc_weights_fetch = ["deep_plc_weights", "mousiki-deep-plc-weights/fetch"]
+dred = ["dep:mousiki-dred-weights", "mousiki-dred-weights/embed"]
+dred_fetch = ["dred", "mousiki-dred-weights/fetch"]
+dnn_debug_float = ["mousiki-deep-plc-weights?/dnn_debug_float"]
+custom_modes = []
+pfa = []
+enable_qext = []
+silk_strict_asserts = []
+hoa_order_6 = []
+hoa_order_7 = ["hoa_order_6"]
+hoa_order_8 = ["hoa_order_7"]
+hoa_order_9 = ["hoa_order_8"]
+hoa_order_10 = ["hoa_order_9"]
+hoa_order_11 = ["hoa_order_10"]
+hoa_order_12 = ["hoa_order_11"]
+
+[dependencies]
+libm = { package = "opus-math", path = "math" }
+cfg-if = "1.0"
+bitflags = "2"
+mousiki-deep-plc-weights = { path = "weights-deep-plc", optional = true }
+mousiki-dred-weights = { path = "weights-dred", optional = true }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+
+[[bin]]
+name = "opus-rs-oracle"
+path = "src/bin/opus_rs_oracle.rs"
+
+[[bin]]
+name = "opus-rs-bench"
+path = "src/bin/opus_rs_bench.rs"
+
+[[test]]
+name = "codec_api"
+path = "tests/codec_api.rs"
+
+[[test]]
+name = "extensions"
+path = "tests/extensions.rs"
+
+[[test]]
+name = "fuzz_decoder"
+path = "tests/fuzz_decoder.rs"
+
+[[test]]
+name = "hybrid_decode"
+path = "tests/hybrid_decode.rs"
+
+[[test]]
+name = "hybrid_encode"
+path = "tests/hybrid_encode.rs"
+
+[[test]]
+name = "lpc_inv_pred_gain"
+path = "tests/lpc_inv_pred_gain.rs"
+
+[[test]]
+name = "opus_encode_regressions"
+path = "tests/opus_encode_regressions.rs"
+
+[[test]]
+name = "opus_padding"
+path = "tests/opus_padding.rs"
+
+[[test]]
+name = "packet_helpers"
+path = "tests/packet_helpers.rs"
+
+[[test]]
+name = "repacketizer"
+path = "tests/repacketizer.rs"
+
+[[test]]
+name = "silk_schur"
+path = "tests/silk_schur.rs"
+
+[[test]]
+name = "test_opus_decode"
+path = "tests/test_opus_decode.rs"
+
+[[test]]
+name = "test_opus_encode"
+path = "tests/test_opus_encode.rs"
+
+[[test]]
+name = "test_opus_projection"
+path = "tests/test_opus_projection.rs"
+
+[[test]]
+name = "trivial_example"
+path = "tests/trivial_example.rs"
+
+[[test]]
+name = "packet_reference"
+path = "tests/packet_reference.rs"
+
+[[test]]
+name = "codec_reference"
+path = "tests/codec_reference.rs"
+
+[[test]]
+name = "codec_downmix_reference"
+path = "tests/codec_downmix_reference.rs"
+
+[[test]]
+name = "fixed_plc_reference"
+path = "tests/fixed_plc_reference.rs"
+required-features = ["fixed_point"]
+
+[[test]]
+name = "custom_reference"
+path = "tests/custom_reference.rs"
+required-features = ["custom_modes"]
+
+[[test]]
+name = "reference_entropy"
+path = "tests/reference_entropy.rs"
+
+[[example]]
+name = "decode"
+path = "examples/decode.rs"
+
+[[example]]
+name = "trivial_example"
+path = "examples/trivial_example.rs"
+
+[[example]]
+name = "opus_packet_tool"
+path = "examples/opus_packet_tool.rs"
+
+[[test]]
+name = "multistream_reference"
+path = "tests/multistream_reference.rs"
+
+[[test]]
+name = "silk_encoder_reference"
+path = "tests/silk_encoder_reference.rs"
+
+[[test]]
+name = "encoder_edges_reference"
+path = "tests/encoder_edges_reference.rs"
+
+[[test]]
+name = "upstream_de57d49_regressions"
+path = "tests/upstream_de57d49_regressions.rs"

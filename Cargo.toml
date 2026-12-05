@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust",
+    "rust/math",
+    "rust/weights-deep-plc",
+    "rust/weights-dred",
+    "crates/ogg-core",
+    "crates/ogg-opus",
+    "crates/opus-rtp",
+    "crates/opus-dsp-util",
+    "crates/opus-tools",
+]
+default-members = ["rust"]
+
+[profile.test]
+opt-level = 2
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
