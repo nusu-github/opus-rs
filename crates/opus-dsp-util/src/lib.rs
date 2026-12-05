@@ -1,22 +1,69 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![forbid(unsafe_code)]
 
-//! Pure-Rust DSP utilities and audio I/O for `opus-tools`.
+//! Pure-Rust DSP utilities and audio container I/O for `opus-tools`.
 //!
-//! M1b skeleton locking Interface Contract 4. Full implementation lands in M6 (`F22`).
+//! ## Architecture
+//! - **Verus Q1 verified core** (compiled identically by both `cargo` and `verus --compile`):
+//!   - [`permute`]: WAV/FLAC/AIFF <-> Vorbis/Opus Family 1 channel permutation bijections.
+//!   - [`container`]: RIFF/AIFF even-padding, WAV plausible-length predicate, `WAVEFORMATEXTENSIBLE`
+//!     GUIDs & speaker masks, RF64 `ds64` header parser, and header format probing.
+//!   - [`r128`]: Overflow-free EBU R128 Q7.8 clamping and ReplayGain -> R128 conversion.
+//!   - [`flac_framing`]: GF(2)\[x\]-verified FLAC CRC-8 / CRC-16, RFC 9639 UTF-8 coded numbers,
+//!     and `STREAMINFO` parser.
+//! - **Pure-Rust DSP & Streaming Audio I/O** (`#[cfg(not(verus_keep_ghost))]`):
+//!   - [`resampler`]: Speex-compatible Kaiser-windowed [`SincResampler`].
+//!   - [`downmix`]: Surround, RFC 8486 Ambix, and discrete [`Downmixer`].
+//!   - [`dither`]: 4th-order noise-shaped TPDF [`NoiseShapedDither`] with silence muting.
+//!   - [`wav`], [`aiff`], [`flac`], [`raw`], [`diag_range`]: Streaming readers, writers, and
+//!     `--save-range` diagnostics.
 
+#[cfg(not(verus_keep_ghost))]
 use core::fmt;
-use std::marker::PhantomData;
 
+#[cfg(verus_keep_ghost)]
+#[allow(unused_imports)]
+use vstd::prelude::*;
+
+pub mod container;
+pub mod flac_framing;
+pub mod permute;
+pub mod r128;
+
+#[cfg(not(verus_keep_ghost))]
+pub mod aiff;
+#[cfg(not(verus_keep_ghost))]
+pub mod diag_range;
+#[cfg(not(verus_keep_ghost))]
+pub mod dither;
+#[cfg(not(verus_keep_ghost))]
+pub mod downmix;
+#[cfg(not(verus_keep_ghost))]
+pub mod flac;
+#[cfg(not(verus_keep_ghost))]
+pub mod raw;
+#[cfg(not(verus_keep_ghost))]
+pub mod resampler;
+#[cfg(not(verus_keep_ghost))]
+pub mod wav;
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests;
+
+/// Error type returned by `opus-dsp-util` operations.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
 pub enum DspUtilError {
     InvalidChannels(usize),
     InvalidSampleRate(u32),
     UnsupportedFormat,
     MalformedHeader,
+    #[cfg(not(verus_keep_ghost))]
     Io(std::io::Error),
     Unimplemented,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl fmt::Display for DspUtilError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -25,21 +72,23 @@ impl fmt::Display for DspUtilError {
             Self::UnsupportedFormat => f.write_str("unsupported audio format"),
             Self::MalformedHeader => f.write_str("malformed audio container header"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Unimplemented => {
-                f.write_str("opus-dsp-util operation unimplemented (scheduled for M6)")
-            }
+            Self::Unimplemented => f.write_str("opus-dsp-util operation unimplemented"),
         }
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl std::error::Error for DspUtilError {}
 
+#[cfg(not(verus_keep_ghost))]
 impl From<std::io::Error> for DspUtilError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }
 }
 
+/// Canonical PCM audio stream descriptor.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormat {
     pub sample_rate: u32,
@@ -48,242 +97,70 @@ pub struct AudioFormat {
     pub total_samples: Option<u64>,
 }
 
-#[derive(Debug)]
-pub struct SincResampler {
-    _private: (),
-}
-
-impl SincResampler {
-    pub fn new(
-        _channels: usize,
-        _in_rate: u32,
-        _out_rate: u32,
-        _quality: u8,
-    ) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    pub fn process_interleaved(
-        &mut self,
-        _input: &[f32],
-        _output: &mut [f32],
-    ) -> Result<(usize, usize), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownmixMode {
-    SurroundToStereo,
-    SurroundToMono,
-    AmbixToStereo,
-    AmbixToMono,
-    DiscreteToMono,
-}
-
-#[derive(Debug)]
-pub struct Downmixer {
-    _private: (),
-}
-
-impl Downmixer {
-    pub fn new(_in_channels: usize, _mode: DownmixMode) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    pub fn process(&self, _input: &[f32], _output: &mut [f32]) -> Result<usize, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct NoiseShapedDither {
-    _private: (),
-}
-
-impl NoiseShapedDither {
-    pub fn new(_channels: usize, _sample_rate: u32) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    pub fn dither_to_i16(
-        &mut self,
-        _input: &[f32],
-        _output: &mut [i16],
-    ) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
+/// Streaming audio source yielding interleaved `f32` frames.
+#[cfg(not(verus_keep_ghost))]
 pub trait AudioInput {
+    /// Returns the stream's audio format metadata.
     fn format(&self) -> AudioFormat;
+
+    /// Reads up to `buf.len() / format().channels` interleaved frames into `buf`.
+    ///
+    /// Returns the number of frames read (`0` on EOF).
     fn read_f32(&mut self, buf: &mut [f32]) -> Result<usize, DspUtilError>;
 }
 
-#[derive(Debug)]
-pub struct WavReader<R> {
-    format: AudioFormat,
-    _reader: PhantomData<R>,
-}
-
-impl<R> WavReader<R> {
-    pub fn open(_reader: R) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-impl<R> AudioInput for WavReader<R> {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn read_f32(&mut self, _buf: &mut [f32]) -> Result<usize, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct AiffReader<R> {
-    format: AudioFormat,
-    _reader: PhantomData<R>,
-}
-
-impl<R> AiffReader<R> {
-    pub fn open(_reader: R) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-impl<R> AudioInput for AiffReader<R> {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn read_f32(&mut self, _buf: &mut [f32]) -> Result<usize, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct FlacReader<R> {
-    format: AudioFormat,
-    _reader: PhantomData<R>,
-}
-
-impl<R> FlacReader<R> {
-    pub fn open(_reader: R) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-impl<R> AudioInput for FlacReader<R> {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn read_f32(&mut self, _buf: &mut [f32]) -> Result<usize, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct RawReader<R> {
-    format: AudioFormat,
-    _reader: PhantomData<R>,
-}
-
-impl<R> RawReader<R> {
-    pub fn open(_reader: R, _format: AudioFormat) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-impl<R> AudioInput for RawReader<R> {
-    fn format(&self) -> AudioFormat {
-        self.format
-    }
-
-    fn read_f32(&mut self, _buf: &mut [f32]) -> Result<usize, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
+/// Streaming audio sink accepting interleaved `f32` or `i16` samples.
+#[cfg(not(verus_keep_ghost))]
 pub trait AudioOutput {
     fn write_f32(&mut self, buf: &[f32]) -> Result<(), DspUtilError>;
     fn write_i16(&mut self, buf: &[i16]) -> Result<(), DspUtilError>;
     fn finalize(self) -> Result<(), DspUtilError>;
 }
 
-#[derive(Debug)]
-pub struct WavWriter<W> {
-    _writer: PhantomData<W>,
-}
+// ---------------------------------------------------------------------------
+// Top-level Re-exports (preserving Interface Contract 4 + additive helpers)
+// ---------------------------------------------------------------------------
 
-impl<W> WavWriter<W> {
-    pub fn new(_writer: W, _format: AudioFormat) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
+pub use container::{
+    detect_format, parse_ds64_header, riff_padded_chunk_size, wav_channel_mask,
+    wav_data_length_plausible, DetectedFormat, Ds64Header, WAV_CHANNEL_MASKS, WAV_IEEE_GUID,
+    WAV_PCM_GUID,
+};
+pub use flac_framing::{
+    decode_flac_utf8, flac_crc16, flac_crc16_update, flac_crc8, flac_crc8_update,
+    parse_flac_streaminfo, FlacStreamInfo, FLAC_CRC16_POLY, FLAC_CRC8_POLY,
+};
+pub use permute::{
+    adjust_wav_mapping, aiff_permute_matrix, wav_permute_index, wav_permute_inv_index,
+    wav_permute_inverse, wav_permute_matrix,
+};
+pub use r128::{clamp_q78_i64, replaygain_q8_to_r128_q78};
 
-impl<W> AudioOutput for WavWriter<W> {
-    fn write_f32(&mut self, _buf: &[f32]) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    fn write_i16(&mut self, _buf: &[i16]) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    fn finalize(self) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct RawWriter<W> {
-    _writer: PhantomData<W>,
-}
-
-impl<W> RawWriter<W> {
-    pub fn new(_writer: W) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-impl<W> AudioOutput for RawWriter<W> {
-    fn write_f32(&mut self, _buf: &[f32]) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    fn write_i16(&mut self, _buf: &[i16]) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    fn finalize(self) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-#[derive(Debug)]
-pub struct RangeDiagWriter<W> {
-    _writer: PhantomData<W>,
-}
-
-impl<W> RangeDiagWriter<W> {
-    pub fn new(_writer: W) -> Result<Self, DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-
-    pub fn write_frame(
-        &mut self,
-        _frame_bytes: usize,
-        _final_range: u32,
-        _toc: u8,
-    ) -> Result<(), DspUtilError> {
-        Err(DspUtilError::Unimplemented)
-    }
-}
-
-pub fn wav_permute_matrix(_channels: usize) -> Result<&'static [usize], DspUtilError> {
-    Err(DspUtilError::Unimplemented)
-}
+#[cfg(not(verus_keep_ghost))]
+pub use aiff::{decode_ieee80, AiffReader, AiffReaderOptions};
+#[cfg(not(verus_keep_ghost))]
+pub use diag_range::RangeDiagWriter;
+#[cfg(not(verus_keep_ghost))]
+pub use dither::{quantize_i16_no_dither, NoiseShapedDither};
+#[cfg(not(verus_keep_ghost))]
+pub use downmix::{
+    parse_ambix_channel_count, should_auto_downmix, upmix_mono_to_stereo, DownmixMode, Downmixer,
+};
+#[cfg(not(verus_keep_ghost))]
+pub use flac::{FlacPicture, FlacReader, FlacReaderOptions};
+#[cfg(not(verus_keep_ghost))]
+pub use permute::{
+    permute_aiff_to_vorbis_interleaved, permute_vorbis_to_wav_interleaved,
+    permute_wav_to_vorbis_interleaved,
+};
+#[cfg(not(verus_keep_ghost))]
+pub use r128::{
+    convert_replaygain_tags, db_to_q78_clamped, is_replaygain_tag_key, parse_replaygain_db,
+    ReplayGainConversion,
+};
+#[cfg(not(verus_keep_ghost))]
+pub use raw::{RawOptions, RawReader, RawWriter};
+#[cfg(not(verus_keep_ghost))]
+pub use resampler::SincResampler;
+#[cfg(not(verus_keep_ghost))]
+pub use wav::{WavReader, WavReaderOptions, WavWriter, WavWriterOptions};

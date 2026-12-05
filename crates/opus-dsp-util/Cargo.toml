@@ -6,3 +6,6 @@ license = "BSD-3-Clause"
 description = "Pure-Rust resampler, surround/ambix downmixer, 4th-order TPDF dither, and WAV/AIFF/FLAC/raw audio I/O"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
