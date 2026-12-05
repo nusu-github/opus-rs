@@ -30,328 +30,53 @@ pub struct OpusExtensionData<'a> {
     pub len: i32,
 }
 
-fn skip_extension_payload(
-    data: &[u8],
-    mut pos: usize,
-    mut len: i32,
-    trailing_short_len: usize,
-    id_byte: u8,
-    header_size: &mut usize,
-) -> Result<(usize, i32), ExtensionError> {
-    *header_size = 0;
-
-    let id = id_byte >> 1;
-    let l_flag = id_byte & 1;
-
-    if (id == 0 && l_flag == 1) || id == 2 {
-        return Ok((pos, len));
-    }
-
-    if id > 0 && id < 32 {
-        let need = usize::from(l_flag);
-        if len < need as i32 {
-            return Err(ExtensionError::InvalidPacket);
-        }
-        pos = pos.checked_add(need).ok_or(ExtensionError::InvalidPacket)?;
-        len -= need as i32;
-        return Ok((pos, len));
-    }
-
-    if l_flag == 0 {
-        if len < trailing_short_len as i32 {
-            return Err(ExtensionError::InvalidPacket);
-        }
-        let advance = (len as usize)
-            .checked_sub(trailing_short_len)
-            .ok_or(ExtensionError::InvalidPacket)?;
-        pos = pos
-            .checked_add(advance)
-            .ok_or(ExtensionError::InvalidPacket)?;
-        len = trailing_short_len as i32;
-    } else {
-        let mut bytes = 0usize;
-        loop {
-            if len < 1 {
-                return Err(ExtensionError::InvalidPacket);
-            }
-            let lacing = *data.get(pos).ok_or(ExtensionError::InvalidPacket)? as usize;
-            pos += 1;
-            *header_size += 1;
-            len -= 1;
-            bytes = bytes
-                .checked_add(lacing)
-                .ok_or(ExtensionError::InvalidPacket)?;
-            len = len
-                .checked_sub(lacing as i32)
-                .ok_or(ExtensionError::InvalidPacket)?;
-            if lacing != 255 {
-                break;
-            }
-        }
-        if bytes > data.len().saturating_sub(pos) {
-            return Err(ExtensionError::InvalidPacket);
-        }
-        pos += bytes;
-    }
-
-    Ok((pos, len))
-}
-
-fn skip_extension(
-    data: &[u8],
-    pos: usize,
-    len: i32,
-    header_size: &mut usize,
-) -> Result<(usize, i32), ExtensionError> {
-    if len == 0 {
-        *header_size = 0;
-        return Ok((pos, 0));
-    }
-    if len < 1 {
-        return Err(ExtensionError::InvalidPacket);
-    }
-    let id_byte = *data.get(pos).ok_or(ExtensionError::InvalidPacket)?;
-    let (pos, remaining) = skip_extension_payload(data, pos + 1, len - 1, 0, id_byte, header_size)?;
-    *header_size += 1;
-    Ok((pos, remaining))
-}
-
 #[derive(Clone)]
 pub struct OpusExtensionIterator<'a> {
     data: &'a [u8],
-    curr_pos: usize,
-    repeat_start: usize,
-    last_long: Option<usize>,
-    src_pos: usize,
-    curr_len: i32,
-    repeat_len: i32,
-    src_len: i32,
-    trailing_short_len: usize,
-    nb_frames: usize,
-    frame_max: usize,
-    curr_frame: usize,
-    repeat_frame: usize,
-    repeat_l: u8,
+    state: crate::verified::extensions::VerifiedExtensionIterState,
 }
 
 impl<'a> OpusExtensionIterator<'a> {
     pub fn new(data: &'a [u8], nb_frames: usize) -> Self {
         assert!(nb_frames <= MAX_FRAMES_PER_PACKET);
-        let len = i32::try_from(data.len()).expect("extension padding length fits in i32");
+        let _ = i32::try_from(data.len()).expect("extension padding length fits in i32");
         Self {
             data,
-            curr_pos: 0,
-            repeat_start: 0,
-            last_long: None,
-            src_pos: 0,
-            curr_len: len,
-            repeat_len: 0,
-            src_len: 0,
-            trailing_short_len: 0,
-            nb_frames,
-            frame_max: nb_frames,
-            curr_frame: 0,
-            repeat_frame: 0,
-            repeat_l: 0,
+            state: crate::verified::extensions::iter_state_new(data.len(), nb_frames),
         }
     }
 
     pub fn reset(&mut self) {
-        self.curr_pos = 0;
-        self.repeat_start = 0;
-        self.last_long = None;
-        self.src_pos = 0;
-        self.curr_len =
-            i32::try_from(self.data.len()).expect("extension padding length fits in i32");
-        self.repeat_len = 0;
-        self.src_len = 0;
-        self.trailing_short_len = 0;
-        self.curr_frame = 0;
-        self.repeat_frame = 0;
-        self.repeat_l = 0;
+        let _ = i32::try_from(self.data.len()).expect("extension padding length fits in i32");
+        crate::verified::extensions::iter_state_reset(&mut self.state, self.data.len());
     }
 
     pub fn set_frame_max(&mut self, frame_max: usize) {
-        self.frame_max = frame_max;
-    }
-
-    fn next_repeat(&mut self) -> Result<Option<OpusExtensionData<'a>>, ExtensionError> {
-        debug_assert!(self.repeat_frame > 0);
-        while self.repeat_frame < self.nb_frames {
-            while self.src_len > 0 {
-                let mut header_size = 0usize;
-                let repeat_id_byte = *self
-                    .data
-                    .get(self.src_pos)
-                    .ok_or(ExtensionError::InvalidPacket)?;
-                let (new_src_pos, new_src_len) =
-                    skip_extension(self.data, self.src_pos, self.src_len, &mut header_size)?;
-                self.src_pos = new_src_pos;
-                self.src_len = new_src_len;
-                if repeat_id_byte <= 3 {
-                    continue;
-                }
-                let mut adjusted_id_byte = repeat_id_byte;
-                if self.repeat_l == 0
-                    && self.repeat_frame + 1 >= self.nb_frames
-                    && Some(self.src_pos) == self.last_long
-                {
-                    adjusted_id_byte &= !1;
-                }
-                let curr_start = self.curr_pos;
-                let (new_curr_pos, new_curr_len) = skip_extension_payload(
-                    self.data,
-                    self.curr_pos,
-                    self.curr_len,
-                    self.trailing_short_len,
-                    adjusted_id_byte,
-                    &mut header_size,
-                )?;
-                self.curr_pos = new_curr_pos;
-                self.curr_len = new_curr_len;
-                if self.curr_len < 0 {
-                    return Err(ExtensionError::InvalidPacket);
-                }
-                if self.repeat_frame >= self.frame_max {
-                    continue;
-                }
-                let payload_start = curr_start
-                    .checked_add(header_size)
-                    .ok_or(ExtensionError::InvalidPacket)?;
-                if payload_start > self.curr_pos {
-                    return Err(ExtensionError::InvalidPacket);
-                }
-                let payload_len = self.curr_pos - payload_start;
-                let len = i32::try_from(payload_len).map_err(|_| ExtensionError::InvalidPacket)?;
-                let frame =
-                    i32::try_from(self.repeat_frame).map_err(|_| ExtensionError::InvalidPacket)?;
-                return Ok(Some(OpusExtensionData {
-                    id: adjusted_id_byte >> 1,
-                    frame,
-                    data: &self.data[payload_start..self.curr_pos],
-                    len,
-                }));
-            }
-            self.src_pos = self.repeat_start;
-            self.src_len = self.repeat_len;
-            self.repeat_frame += 1;
-        }
-        self.repeat_start = self.curr_pos;
-        self.last_long = None;
-        if self.repeat_l == 0 {
-            self.curr_frame += 1;
-            if self.curr_frame >= self.nb_frames {
-                self.curr_len = 0;
-            }
-        }
-        self.repeat_frame = 0;
-        Ok(None)
+        crate::verified::extensions::iter_state_set_frame_max(
+            &mut self.state,
+            frame_max,
+            self.data.len(),
+        );
     }
 
     pub fn next_extension(&mut self) -> Result<Option<OpusExtensionData<'a>>, ExtensionError> {
-        if self.curr_len < 0 {
-            return Err(ExtensionError::InvalidPacket);
-        }
-
-        if self.repeat_frame > 0
-            && let Some(ext) = self.next_repeat()?
-        {
-            return Ok(Some(ext));
-        }
-
-        if self.curr_frame >= self.frame_max {
-            return Ok(None);
-        }
-
-        while self.curr_len > 0 {
-            let curr_data0 = self.curr_pos;
-            let id_byte = *self
-                .data
-                .get(curr_data0)
-                .ok_or(ExtensionError::InvalidPacket)?;
-            let id = id_byte >> 1;
-            let l_flag = id_byte & 1;
-            let mut header_size = 0usize;
-            let (new_pos, new_len) =
-                skip_extension(self.data, self.curr_pos, self.curr_len, &mut header_size)?;
-            self.curr_pos = new_pos;
-            self.curr_len = new_len;
-            if self.curr_len < 0 {
-                return Err(ExtensionError::InvalidPacket);
-            }
-
-            if id == 1 {
-                if l_flag == 0 {
-                    self.curr_frame += 1;
-                } else {
-                    let incr = *self
-                        .data
-                        .get(curr_data0 + 1)
-                        .ok_or(ExtensionError::InvalidPacket)?;
-                    if incr == 0 {
-                        continue;
-                    }
-                    self.curr_frame = self
-                        .curr_frame
-                        .checked_add(incr as usize)
-                        .ok_or(ExtensionError::InvalidPacket)?;
-                }
-                if self.curr_frame >= self.nb_frames {
-                    self.curr_len = -1;
-                    return Err(ExtensionError::InvalidPacket);
-                }
-                if self.curr_frame >= self.frame_max {
-                    self.curr_len = 0;
-                }
-                self.repeat_start = self.curr_pos;
-                self.last_long = None;
-                self.trailing_short_len = 0;
-            } else if id == 2 {
-                self.repeat_l = l_flag;
-                self.repeat_frame = self.curr_frame + 1;
-                let repeat_len = curr_data0
-                    .checked_sub(self.repeat_start)
-                    .ok_or(ExtensionError::InvalidPacket)?;
-                self.repeat_len =
-                    i32::try_from(repeat_len).map_err(|_| ExtensionError::InvalidPacket)?;
-                self.src_pos = self.repeat_start;
-                self.src_len = self.repeat_len;
-                if let Some(ext) = self.next_repeat()? {
-                    return Ok(Some(ext));
-                }
-            } else if id > 2 {
-                if id >= 32 {
-                    self.last_long = Some(self.curr_pos);
-                    self.trailing_short_len = 0;
-                } else {
-                    self.trailing_short_len = self
-                        .trailing_short_len
-                        .checked_add(l_flag as usize)
-                        .ok_or(ExtensionError::InvalidPacket)?;
-                }
-                if self.curr_frame >= self.frame_max {
-                    continue;
-                }
-                let data_start = curr_data0
-                    .checked_add(header_size)
-                    .ok_or(ExtensionError::InvalidPacket)?;
-                if data_start > self.curr_pos {
-                    return Err(ExtensionError::InvalidPacket);
-                }
-                let payload_len = self.curr_pos - data_start;
+        let maybe_span =
+            crate::verified::extensions::iter_next_extension_verified(self.data, &mut self.state)
+                .map_err(|()| ExtensionError::InvalidPacket)?;
+        match maybe_span {
+            None => Ok(None),
+            Some(span) => {
+                let payload_len = span.end - span.start;
                 let len = i32::try_from(payload_len).map_err(|_| ExtensionError::InvalidPacket)?;
-                let frame =
-                    i32::try_from(self.curr_frame).map_err(|_| ExtensionError::InvalidPacket)?;
-                return Ok(Some(OpusExtensionData {
-                    id,
+                let frame = i32::try_from(span.frame).map_err(|_| ExtensionError::InvalidPacket)?;
+                Ok(Some(OpusExtensionData {
+                    id: span.id,
                     frame,
-                    data: &self.data[data_start..self.curr_pos],
+                    data: &self.data[span.start..span.end],
                     len,
-                }));
+                }))
             }
         }
-
-        Ok(None)
     }
 
     /// Returns the first matching extension for one frame, preserving later frames.
@@ -397,15 +122,10 @@ pub fn opus_packet_extensions_count(
     if len > data.len() || nb_frames > MAX_FRAMES_PER_PACKET || len > i32::MAX as usize {
         return Err(ExtensionError::BadArgument);
     }
-    let bounded = &data[..len];
-    let mut iter = OpusExtensionIterator::new(bounded, nb_frames);
-    let mut count = 0usize;
-    loop {
-        match iter.next_extension() {
-            Ok(Some(_)) => count += 1,
-            Ok(None) | Err(_) => break Ok(count),
-        }
-    }
+    Ok(crate::verified::extensions::count_extensions_verified(
+        &data[..len],
+        nb_frames,
+    ))
 }
 
 pub fn opus_packet_extensions_count_ext(
@@ -421,21 +141,13 @@ pub fn opus_packet_extensions_count_ext(
     {
         return Err(ExtensionError::BadArgument);
     }
-    let bounded = &data[..len];
-    let mut iter = OpusExtensionIterator::new(bounded, nb_frames);
-    for slot in nb_frame_exts.iter_mut().take(nb_frames) {
-        *slot = 0;
-    }
-    let mut count = 0usize;
-    loop {
-        match iter.next_extension() {
-            Ok(Some(ext)) => {
-                nb_frame_exts[ext.frame as usize] += 1;
-                count += 1;
-            }
-            Ok(None) | Err(_) => break Ok(count),
-        }
-    }
+    Ok(
+        crate::verified::extensions::count_extensions_per_frame_verified(
+            &data[..len],
+            nb_frames,
+            &mut nb_frame_exts[..nb_frames],
+        ),
+    )
 }
 
 pub fn opus_packet_extensions_parse<'a>(
@@ -475,20 +187,16 @@ pub fn opus_packet_extensions_parse_ext<'a>(
         return Err(ExtensionError::BadArgument);
     }
     let bounded = &data[..len];
-    let mut nb_frames_cum = [0usize; MAX_FRAMES_PER_PACKET + 1];
-    let mut prev_total = 0usize;
-    for (dst, &val) in nb_frames_cum
-        .iter_mut()
-        .take(nb_frames)
-        .zip(nb_frame_exts.iter())
-    {
-        let count = usize::try_from(val).map_err(|_| ExtensionError::BadArgument)?;
-        *dst = prev_total;
-        prev_total = prev_total
-            .checked_add(count)
-            .ok_or(ExtensionError::InvalidPacket)?;
-    }
-    nb_frames_cum[nb_frames] = prev_total;
+    let mut nb_frames_cum =
+        crate::verified::extensions::build_frame_ext_offsets(nb_frame_exts, nb_frames).map_err(
+            |code| {
+                if code == 1 {
+                    ExtensionError::BadArgument
+                } else {
+                    ExtensionError::InvalidPacket
+                }
+            },
+        )?;
     let frame_ends = nb_frames_cum;
 
     let mut iter = OpusExtensionIterator::new(bounded, nb_frames);
@@ -532,27 +240,23 @@ fn write_extension_payload(
         Ok(pos + need)
     } else {
         let ext_len = usize::try_from(ext.len).map_err(|_| ExtensionError::BadArgument)?;
-        let mut length_bytes = 1 + ext_len / 255;
-        if last {
-            length_bytes = 0;
-        }
+        let (length_bytes, total_bytes) =
+            crate::verified::extensions::extension_payload_encoded_len(ext.id, ext_len, last)
+                .ok_or(ExtensionError::BufferTooSmall)?;
         let available = len.checked_sub(pos).ok_or(ExtensionError::BufferTooSmall)?;
-        if available < length_bytes + ext_len {
+        if available < total_bytes {
             return Err(ExtensionError::BufferTooSmall);
         }
         if let Some(buf) = data.as_mut().filter(|_| !last) {
-            for byte in buf.iter_mut().skip(pos).take(ext_len / 255) {
-                *byte = 255;
-            }
-            if length_bytes > 0 {
-                buf[pos + length_bytes - 1] = (ext_len % 255) as u8;
-            }
+            let written_end =
+                crate::verified::extensions::write_extension_length_lacing(buf, pos, ext_len);
+            debug_assert_eq!(written_end, pos + length_bytes);
         }
         if let Some(buf) = data.as_mut() {
-            buf[pos + length_bytes..pos + length_bytes + ext_len]
+            buf[pos + length_bytes..pos + total_bytes]
                 .copy_from_slice(ext.data.get(..ext_len).ok_or(ExtensionError::BadArgument)?);
         }
-        Ok(pos + length_bytes + ext_len)
+        Ok(pos + total_bytes)
     }
 }
 
@@ -605,20 +309,13 @@ pub fn opus_packet_extensions_generate(
     }
 
     for (i, ext) in extensions.iter().enumerate() {
-        if !(3..=127).contains(&ext.id) {
-            return Err(ExtensionError::BadArgument);
-        }
-        if ext.frame < 0 || ext.frame as usize >= nb_frames {
-            return Err(ExtensionError::BadArgument);
-        }
-        if ext.id < 32 {
-            if ext.len < 0 || ext.len > 1 {
-                return Err(ExtensionError::BadArgument);
-            }
-        } else if ext.len < 0 {
-            return Err(ExtensionError::BadArgument);
-        }
-        if ext.len > 0 && ext.data.len() < ext.len as usize {
+        if !crate::verified::extensions::validate_extension_descriptor(
+            ext.id,
+            ext.frame,
+            ext.len,
+            ext.data.len(),
+            nb_frames,
+        ) {
             return Err(ExtensionError::BadArgument);
         }
 

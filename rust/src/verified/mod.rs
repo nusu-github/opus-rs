@@ -1,7 +1,48 @@
-//! Option R1 Q1/Q2 Verus-verified core codec modules placeholder.
+//! Option R1 Q1 Verus-verified core codec modules (`0` raw pointers, 0-gap).
 //!
-//! **Milestone Ownership:** M2 (`F06`-`F11`).
-//!
-//! In M2 this module tree will host zero-`unsafe` Verus-verified parsers,
-//! repacketizer/extensions, range coder, CWRS/PVQ allocation, and SILK
-//! fixed-point/integer SIMD kernels compiled directly via `verus --compile`.
+//! Each submodule compiles identically under standard Cargo (`#![no_std]` + `alloc`),
+//! standalone `verus --crate-type=lib`, and `verus --compile` from the exact same
+//! executable function bodies.
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(unused_macros)]
+macro_rules! verus {
+    ($($tt:tt)*) => {};
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(unused_macros)]
+macro_rules! proof {
+    ($($tt:tt)*) => {};
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(unused_macros)]
+macro_rules! proof_decl {
+    ($($tt:tt)*) => {};
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(unused_macros)]
+macro_rules! verus_while {
+    (while ($cond:expr) spec [$($spec:tt)*] $body:block) => {
+        while $cond $body
+    };
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(unused_macros)]
+macro_rules! verus_loop {
+    (loop spec [$($spec:tt)*] $body:block) => {
+        loop $body
+    };
+}
+
+pub mod extensions;
+pub mod layout;
+pub mod packet;
+pub mod repacketizer;
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[path = "../../tests/m2a_q1_parsers.rs"]
+mod m2a_q1_parsers_tests;

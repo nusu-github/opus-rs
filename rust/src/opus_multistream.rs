@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 
 use crate::celt::{
     OpusRes, amp2_log2, celt_inner_prod, celt_log2, celt_preemphasis, clt_mdct_forward,
-    compute_band_energies, float2int16, isqrt32, opus_custom_mode_find_static_ref,
-    resampling_factor,
+    compute_band_energies, float2int16, opus_custom_mode_find_static_ref, resampling_factor,
 };
 use crate::opus_decoder::{
     OpusDecodeError, OpusDecoder, OpusDecoderCtlError, OpusDecoderCtlRequest, OpusDecoderInitError,
@@ -254,16 +253,12 @@ fn build_layout(
     coupled_streams: usize,
     mapping: &[u8],
 ) -> Result<ChannelLayout, OpusMultistreamDecoderError> {
-    if channels == 0
-        || channels > 255
-        || coupled_streams > streams
-        || streams == 0
-        || streams > 255 - coupled_streams
-    {
-        return Err(OpusMultistreamDecoderError::BadArgument);
-    }
-
-    if mapping.len() < channels {
+    if !crate::verified::layout::validate_decoder_layout(
+        channels,
+        streams,
+        coupled_streams,
+        mapping,
+    ) {
         return Err(OpusMultistreamDecoderError::BadArgument);
     }
 
@@ -274,10 +269,6 @@ fn build_layout(
         mapping: [u8::MAX; 256],
     };
     layout.mapping[..channels].copy_from_slice(&mapping[..channels]);
-    if !validate_layout(&layout) {
-        return Err(OpusMultistreamDecoderError::BadArgument);
-    }
-
     Ok(layout)
 }
 
@@ -355,62 +346,29 @@ const VORBIS_MAPPINGS: [VorbisLayout; 8] = [
 /// Verifies that the layout only references stream indices that exist.
 #[must_use]
 pub(crate) fn validate_layout(layout: &ChannelLayout) -> bool {
-    let Some(max_channel) = layout.nb_streams.checked_add(layout.nb_coupled_streams) else {
-        return false;
-    };
-
-    if max_channel > u8::MAX as usize {
-        return false;
-    }
-
-    if layout.nb_channels > layout.mapping.len() {
-        return false;
-    }
-
-    layout
-        .mapping
-        .iter()
-        .take(layout.nb_channels)
-        .all(|&value| value == u8::MAX || usize::from(value) < max_channel)
+    crate::verified::layout::validate_layout_mapping(
+        layout.nb_channels,
+        layout.nb_streams,
+        layout.nb_coupled_streams,
+        &layout.mapping,
+    )
 }
 
 /// Ensures each stream in the layout has a channel mapping.
 #[must_use]
 pub(crate) fn validate_encoder_layout(layout: &ChannelLayout) -> bool {
-    for stream in 0..layout.nb_streams {
-        if stream < layout.nb_coupled_streams {
-            if get_left_channel(layout, stream, None).is_none() {
-                return false;
-            }
-            if get_right_channel(layout, stream, None).is_none() {
-                return false;
-            }
-        } else if get_mono_channel(layout, stream, None).is_none() {
-            return false;
-        }
-    }
-
-    true
+    crate::verified::layout::validate_encoder_layout_mapping(
+        layout.nb_channels,
+        layout.nb_streams,
+        layout.nb_coupled_streams,
+        &layout.mapping,
+    )
 }
 
 /// Validates the ambisonics channel count and returns the derived stream layout.
 #[must_use]
 pub(crate) fn validate_ambisonics(channels: usize) -> Option<(usize, usize)> {
-    if !(1..=227).contains(&channels) {
-        return None;
-    }
-
-    let order_plus_one = isqrt32(channels as u32) as usize;
-    let acn_channels = order_plus_one.checked_mul(order_plus_one)?;
-    let nondiegetic_channels = channels.checked_sub(acn_channels)?;
-
-    if nondiegetic_channels != 0 && nondiegetic_channels != 2 {
-        return None;
-    }
-
-    let streams = acn_channels + usize::from(nondiegetic_channels != 0);
-    let coupled_streams = usize::from(nondiegetic_channels != 0);
-    Some((streams, coupled_streams))
+    crate::verified::layout::validate_ambisonics_channels(channels)
 }
 
 fn surround_rate_allocation(
@@ -566,8 +524,7 @@ fn next_index(prev: Option<usize>) -> Option<usize> {
 }
 
 fn find_channel(layout: &ChannelLayout, start: usize, target: usize) -> Option<usize> {
-    let limit = layout.nb_channels.min(layout.mapping.len());
-    (start..limit).find(|&i| usize::from(layout.mapping[i]) == target)
+    crate::verified::layout::find_mapped_channel(&layout.mapping, layout.nb_channels, start, target)
 }
 
 /// Returns the next channel mapped to the left slot of `stream_id`.
@@ -1330,20 +1287,21 @@ fn build_encoder_layout(
     coupled_streams: usize,
     mapping: &[u8],
 ) -> Result<ChannelLayout, OpusMultistreamEncoderError> {
-    let layout =
-        build_layout(channels, streams, coupled_streams, mapping).map_err(|err| match err {
-            OpusMultistreamDecoderError::BadArgument => OpusMultistreamEncoderError::BadArgument,
-            _ => OpusMultistreamEncoderError::InternalError,
-        })?;
-    if streams
-        .checked_add(coupled_streams)
-        .is_none_or(|total| total > channels)
-    {
+    if !crate::verified::layout::validate_encoder_layout_full(
+        channels,
+        streams,
+        coupled_streams,
+        mapping,
+    ) {
         return Err(OpusMultistreamEncoderError::BadArgument);
     }
-    if !validate_encoder_layout(&layout) {
-        return Err(OpusMultistreamEncoderError::BadArgument);
-    }
+    let mut layout = ChannelLayout {
+        nb_channels: channels,
+        nb_streams: streams,
+        nb_coupled_streams: coupled_streams,
+        mapping: [u8::MAX; 256],
+    };
+    layout.mapping[..channels].copy_from_slice(&mapping[..channels]);
     Ok(layout)
 }
 

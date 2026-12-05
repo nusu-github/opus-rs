@@ -112,22 +112,24 @@ impl OpusRepacketizer {
         if len < 1 || len > data.len() {
             return Err(RepacketizerError::InvalidPacket);
         }
-        if self.nb_frames == 0 {
-            self.toc = data[0];
-            self.framesize = opus_packet_get_samples_per_frame(data, 8000)? as usize;
-        } else if (self.toc & 0xFC) != (data[0] & 0xFC) {
-            return Err(RepacketizerError::InvalidPacket);
-        }
-
-        let curr_nb_frames = opus_packet_get_nb_frames(data, len)? as usize;
-        if (curr_nb_frames + self.nb_frames) * self.framesize > 960 {
-            return Err(RepacketizerError::InvalidPacket);
-        }
+        let new_framesize = opus_packet_get_samples_per_frame(data, 8000)?;
+        let curr_nb_frames = opus_packet_get_nb_frames(data, len)?;
+        let (toc, framesize, _total_frames) = crate::verified::repacketizer::validate_cat_state(
+            self.nb_frames,
+            self.toc,
+            self.framesize,
+            data[0],
+            curr_nb_frames,
+            new_framesize,
+        )
+        .ok_or(RepacketizerError::InvalidPacket)?;
 
         let parsed = opus_packet_parse_impl(data, len, self_delimited)?;
         if parsed.frame_count == 0 {
             return Err(RepacketizerError::InvalidPacket);
         }
+        self.toc = toc;
+        self.framesize = framesize;
 
         let base = self.buffer.len();
         self.buffer.extend_from_slice(&data[..len]);
@@ -186,10 +188,13 @@ impl OpusRepacketizer {
         pad: bool,
         extensions: &[OpusExtensionData<'_>],
     ) -> Result<usize, RepacketizerError> {
-        if begin >= end || end > self.nb_frames {
-            return Err(RepacketizerError::BadArgument);
-        }
-        if maxlen > data.len() {
+        if !crate::verified::repacketizer::validate_out_range_args(
+            begin,
+            end,
+            self.nb_frames,
+            maxlen,
+            data.len(),
+        ) {
             return Err(RepacketizerError::BadArgument);
         }
 
@@ -207,7 +212,9 @@ impl OpusRepacketizer {
         for i in 0..end {
             let pad_len = self.padding_len[i];
             let nb_pad_frames = usize::from(self.padding_nb_frames[i]);
-            if pad_len == 0 || nb_pad_frames == 0 || i + nb_pad_frames <= begin {
+            if pad_len == 0
+                || !crate::verified::extensions::packet_overlaps_slice(i, nb_pad_frames, begin, end)
+            {
                 continue;
             }
             let pad_start = self.frames[i]
@@ -233,7 +240,9 @@ impl OpusRepacketizer {
         for i in 0..end {
             let pad_len = self.padding_len[i];
             let nb_pad_frames = usize::from(self.padding_nb_frames[i]);
-            if pad_len == 0 || nb_pad_frames == 0 || i + nb_pad_frames <= begin {
+            if pad_len == 0
+                || !crate::verified::extensions::packet_overlaps_slice(i, nb_pad_frames, begin, end)
+            {
                 continue;
             }
             let pad_start = self.frames[i]
@@ -256,9 +265,14 @@ impl OpusRepacketizer {
             )
             .map_err(|_| RepacketizerError::InvalidPacket)?;
             for mut ext in frame_exts.into_iter().take(parsed_count) {
-                let f = i as i32 + ext.frame;
-                if f >= begin as i32 && f < end as i32 {
-                    ext.frame = f - begin as i32;
+                if let Some(new_frame) = crate::verified::extensions::remap_extension_frame_for_slice(
+                    i,
+                    nb_pad_frames,
+                    ext.frame as usize,
+                    begin,
+                    end,
+                ) {
+                    ext.frame = new_frame as i32;
                     all_extensions.push(ext);
                 }
             }
@@ -302,7 +316,6 @@ impl OpusRepacketizer {
 
         if count > 2 || (pad && tot_size < maxlen) || ext_count > 0 {
             let mut vbr = false;
-            let mut pad_amount = 0usize;
 
             // Restart for padding path.
             ptr = 0;
@@ -344,10 +357,6 @@ impl OpusRepacketizer {
                 ptr += 1;
             }
 
-            if pad && tot_size < maxlen {
-                pad_amount = maxlen - tot_size;
-            }
-
             if ext_count > 0 {
                 ext_len = extensions::opus_packet_extensions_generate(
                     None,
@@ -357,37 +366,27 @@ impl OpusRepacketizer {
                     false,
                 )
                 .map_err(map_extension_error)?;
-                if !pad {
-                    pad_amount = ext_len
-                        + if ext_len == 0 {
-                            1
-                        } else {
-                            ext_len.div_ceil(254)
-                        };
-                }
             }
 
+            let (pad_amount, nb_255s, last_pad_byte, pad_ones_begin, pad_ones_end, new_tot_size) =
+                crate::verified::repacketizer::compute_code3_padding_layout(
+                    tot_size, maxlen, pad, ext_count, ext_len,
+                )
+                .ok_or(RepacketizerError::BufferTooSmall)?;
+
             if pad_amount != 0 {
-                let nb_255s = (pad_amount - 1) / 255;
-                let size_ok = tot_size
-                    .checked_add(ext_len)
-                    .and_then(|s| s.checked_add(nb_255s + 1))
-                    .is_none_or(|needed| needed > maxlen);
-                if size_ok {
-                    return Err(RepacketizerError::BufferTooSmall);
-                }
-                ext_begin = tot_size + pad_amount - ext_len;
-                ones_begin = tot_size + nb_255s + 1;
-                ones_end = tot_size + pad_amount - ext_len;
+                ext_begin = pad_ones_end;
+                ones_begin = pad_ones_begin;
+                ones_end = pad_ones_end;
 
                 data[1] |= 0x40;
-                for _ in 0..nb_255s {
-                    data[ptr] = 255;
-                    ptr += 1;
-                }
-                data[ptr] = (pad_amount - 255 * nb_255s - 1) as u8;
-                ptr += 1;
-                tot_size += pad_amount;
+                ptr = crate::verified::repacketizer::write_code3_padding_header(
+                    data,
+                    ptr,
+                    nb_255s,
+                    last_pad_byte,
+                );
+                tot_size = new_tot_size;
             }
 
             if vbr {
@@ -464,14 +463,7 @@ impl OpusRepacketizer {
 }
 
 fn encode_size(size: usize, data: &mut [u8]) -> usize {
-    if size < 252 {
-        data[0] = size as u8;
-        1
-    } else {
-        data[0] = 252 + (size & 0x3) as u8;
-        data[1] = ((size - usize::from(data[0])) >> 2) as u8;
-        2
-    }
+    crate::verified::repacketizer::encode_size_verified(size, data)
 }
 
 /// Pads a packet to `new_len`, preserving frame ordering and ToC header.
@@ -490,14 +482,10 @@ pub(crate) fn opus_packet_pad_with_extensions(
     pad: bool,
     extensions: &[OpusExtensionData<'_>],
 ) -> Result<usize, RepacketizerError> {
-    if len < 1 || len > data.len() {
-        return Err(RepacketizerError::BadArgument);
-    }
-    if len == new_len {
+    let delta = crate::verified::repacketizer::validate_pad_args(len, new_len, data.len())
+        .ok_or(RepacketizerError::BadArgument)?;
+    if delta == 0 {
         return Ok(len);
-    }
-    if len > new_len || new_len > data.len() {
-        return Err(RepacketizerError::BadArgument);
     }
 
     let mut copy = Vec::with_capacity(len);
@@ -528,14 +516,10 @@ fn opus_packet_pad_impl(
     new_len: usize,
     pad: bool,
 ) -> Result<(), RepacketizerError> {
-    if len < 1 || len > data.len() {
-        return Err(RepacketizerError::BadArgument);
-    }
-    if len == new_len {
+    let delta = crate::verified::repacketizer::validate_pad_args(len, new_len, data.len())
+        .ok_or(RepacketizerError::BadArgument)?;
+    if delta == 0 {
         return Ok(());
-    }
-    if len > new_len || new_len > data.len() {
-        return Err(RepacketizerError::BadArgument);
     }
 
     let mut copy = Vec::with_capacity(len);
@@ -582,14 +566,10 @@ pub fn opus_multistream_packet_pad(
     new_len: usize,
     nb_streams: usize,
 ) -> Result<(), RepacketizerError> {
-    if len < 1 || len > data.len() {
-        return Err(RepacketizerError::BadArgument);
-    }
-    if len == new_len {
+    let delta = crate::verified::repacketizer::validate_pad_args(len, new_len, data.len())
+        .ok_or(RepacketizerError::BadArgument)?;
+    if delta == 0 {
         return Ok(());
-    }
-    if len > new_len || new_len > data.len() {
-        return Err(RepacketizerError::BadArgument);
     }
 
     let mut offset = 0usize;
@@ -599,14 +579,18 @@ pub fn opus_multistream_packet_pad(
             return Err(RepacketizerError::InvalidPacket);
         }
         let parsed = opus_packet_parse_impl(&data[offset..], remaining, true)?;
-        if parsed.packet_offset > remaining {
-            return Err(RepacketizerError::InvalidPacket);
-        }
-        offset += parsed.packet_offset;
-        remaining -= parsed.packet_offset;
+        let (next_off, next_rem) = crate::verified::repacketizer::advance_multistream_offset(
+            offset,
+            remaining,
+            parsed.packet_offset,
+            len,
+        )
+        .ok_or(RepacketizerError::InvalidPacket)?;
+        offset = next_off;
+        remaining = next_rem;
     }
 
-    opus_packet_pad(&mut data[offset..], remaining, remaining + (new_len - len))
+    opus_packet_pad(&mut data[offset..], remaining, remaining + delta)
 }
 
 pub fn opus_multistream_packet_unpad(
@@ -658,11 +642,18 @@ pub fn opus_multistream_packet_unpad(
             &[],
         )?;
 
-        dst_len += out_len;
-        offset += packet_offset;
-        remaining = remaining
-            .checked_sub(packet_offset)
+        let (next_dst, next_off, next_rem) =
+            crate::verified::repacketizer::advance_multistream_unpad_dst(
+                dst_len,
+                out_len,
+                offset,
+                packet_offset,
+                len,
+            )
             .ok_or(RepacketizerError::InvalidPacket)?;
+        dst_len = next_dst;
+        offset = next_off;
+        remaining = next_rem;
     }
 
     Ok(dst_len)

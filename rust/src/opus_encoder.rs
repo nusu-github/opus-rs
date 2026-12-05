@@ -1349,40 +1349,7 @@ fn gen_toc(mode: i32, framerate: i32, bandwidth: Bandwidth, channels: i32) -> u8
 }
 
 pub(crate) fn frame_size_select(frame_size: i32, variable_duration: i32, fs: i32) -> Option<i32> {
-    if frame_size < fs / 400 {
-        return None;
-    }
-
-    let new_size = if variable_duration == OPUS_FRAMESIZE_ARG {
-        frame_size
-    } else if (OPUS_FRAMESIZE_2_5_MS..=OPUS_FRAMESIZE_120_MS).contains(&variable_duration) {
-        if variable_duration <= OPUS_FRAMESIZE_40_MS {
-            (fs / 400) << (variable_duration - OPUS_FRAMESIZE_2_5_MS)
-        } else {
-            (variable_duration - OPUS_FRAMESIZE_2_5_MS - 2) * fs / 50
-        }
-    } else {
-        return None;
-    };
-
-    if new_size > frame_size {
-        return None;
-    }
-    if new_size > fs {
-        return None;
-    }
-
-    let valid = 400 * new_size == fs
-        || 200 * new_size == fs
-        || 100 * new_size == fs
-        || 50 * new_size == fs
-        || 25 * new_size == fs
-        || 50 * new_size == 3 * fs
-        || 50 * new_size == 4 * fs
-        || 50 * new_size == 5 * fs
-        || 50 * new_size == 6 * fs;
-
-    valid.then_some(new_size)
+    crate::verified::layout::frame_size_select(frame_size, variable_duration, fs)
 }
 
 fn user_bitrate_to_bitrate(
