@@ -1,29 +1,69 @@
 #![cfg_attr(not(verus_keep_ghost), no_std)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![forbid(unsafe_code)]
 
-//! Pure-Rust RFC 3533 Ogg framing layer (`no_std` + `alloc`).
+//! Pure-Rust RFC 3533 Ogg framing layer (`no_std` + `alloc`) with Verus Q1 formal proofs.
 //!
-//! M1b skeleton locking Interface Contract 3. Full implementation and Verus Q1
-//! proofs (`ogg_crc32` GF(2) equivalence, lacing bijection, page bounds) land in M5 (`F18`).
+//! Verified Q1 theorems (zero-gap single-source compilation via `verus --compile`):
+//! - **Theorem 1 (`crc`)**: Table-driven `ogg_crc32` equals the bit-by-bit GF(2)\[x\]
+//!   polynomial division specification (`0x04c1_1db7`, MSB-first, init `0`, xorout `0`).
+//! - **Theorem 2 (`lacing`, `page`)**: RFC 3533 lacing encode/decode bijection for arbitrary
+//!   packet lengths and `OggPage::serialize` / `OggPage::parse` round-trip bijection.
+//! - **Theorem 3 (`page`, `sync`)**: RFC 3533 page size bounds (`<= 65307`), total panic-free
+//!   parsing over untrusted byte slices, and `resync_step`/`scan_next_page` strict progress
+//!   and termination guarantees.
 
 extern crate alloc;
 
-use alloc::vec::Vec;
 use core::fmt;
 
 #[cfg(verus_keep_ghost)]
 #[allow(unused_imports)]
 use vstd::prelude::*;
 
+pub mod crc;
+pub mod lacing;
+pub mod page;
+pub mod stream;
+pub mod sync;
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests;
+
+/// RFC 3533 Ogg capture pattern (`"OggS"`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OGG_CAPTURE_PATTERN: [u8; 4] = *b"OggS";
+
+/// RFC 3533 non-reflected CRC32 generator polynomial.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OGG_CRC_POLY: u32 = 0x04c1_1db7;
+
+/// Maximum Ogg page header size (`27 + 255 = 282` bytes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_HEADER_SIZE: usize = 27 + 255;
+
+/// Maximum Ogg page body size (`255 * 255 = 65025` bytes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_BODY_SIZE: usize = 255 * 255;
+
+/// Maximum Ogg page total size (`282 + 65025 = 65307` bytes).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_PAGE_SIZE: usize = MAX_HEADER_SIZE + MAX_BODY_SIZE;
+
+/// Header type flag: first packet on page continues a packet from the previous page (`0x01`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const FLAG_CONTINUED: u8 = 0x01;
+
+/// Header type flag: beginning of logical bitstream (`0x02`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const FLAG_BOS: u8 = 0x02;
+
+/// Header type flag: end of logical bitstream (`0x04`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const FLAG_EOS: u8 = 0x04;
 
+/// Errors returned by RFC 3533 Ogg framing, parsing, and stream operations.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OggError {
     InvalidCapturePattern,
@@ -53,120 +93,19 @@ impl fmt::Display for OggError {
             Self::PageTooLarge => f.write_str("Ogg page exceeds RFC 3533 maximum size"),
             Self::SerialMismatch => f.write_str("Ogg bitstream serial mismatch"),
             Self::Discontinuity => f.write_str("Ogg stream discontinuity"),
-            Self::Unimplemented => f.write_str("ogg-core operation unimplemented (scheduled for M5)"),
+            Self::Unimplemented => f.write_str("ogg-core operation unimplemented"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OggPage {
-    pub version: u8,
-    pub header_type: u8,
-    pub granule_position: i64,
-    pub bitstream_serial_number: u32,
-    pub page_sequence_number: u32,
-    pub checksum: u32,
-    pub segment_table: Vec<u8>,
-    pub body: Vec<u8>,
-}
+impl core::error::Error for OggError {}
 
-impl OggPage {
-    pub const fn is_continued(&self) -> bool {
-        (self.header_type & FLAG_CONTINUED) != 0
-    }
-
-    pub const fn is_bos(&self) -> bool {
-        (self.header_type & FLAG_BOS) != 0
-    }
-
-    pub const fn is_eos(&self) -> bool {
-        (self.header_type & FLAG_EOS) != 0
-    }
-
-    pub fn parse(_bytes: &[u8]) -> Result<(Self, usize), OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn serialize(&self) -> Result<Vec<u8>, OggError> {
-        Err(OggError::Unimplemented)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OggPacket {
-    pub data: Vec<u8>,
-    pub bos: bool,
-    pub eos: bool,
-    pub granule_position: i64,
-    pub packet_no: i64,
-}
-
-#[derive(Debug, Default)]
-pub struct OggSyncState {
-    buffer: Vec<u8>,
-}
-
-impl OggSyncState {
-    pub const fn new() -> Self {
-        Self { buffer: Vec::new() }
-    }
-
-    pub fn write(&mut self, data: &[u8]) {
-        self.buffer.extend_from_slice(data);
-    }
-
-    pub fn page_out(&mut self) -> Result<Option<OggPage>, OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn reset(&mut self) {
-        self.buffer.clear();
-    }
-}
-
-#[derive(Debug)]
-pub struct OggStreamState {
-    serial_no: u32,
-}
-
-impl OggStreamState {
-    pub const fn new(serial_no: u32) -> Self {
-        Self { serial_no }
-    }
-
-    pub const fn serial_no(&self) -> u32 {
-        self.serial_no
-    }
-
-    pub fn page_in(&mut self, _page: &OggPage) -> Result<(), OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn packet_out(&mut self) -> Result<Option<OggPacket>, OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn packet_in(&mut self, _packet: &OggPacket) -> Result<(), OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn page_out(&mut self) -> Result<Option<OggPage>, OggError> {
-        Err(OggError::Unimplemented)
-    }
-
-    pub fn flush(&mut self) -> Result<Option<OggPage>, OggError> {
-        Err(OggError::Unimplemented)
-    }
-}
-
-pub fn ogg_crc32(_data: &[u8]) -> u32 {
-    todo!("Implemented in M5")
-}
-
-pub fn encode_lacing(_len: usize) -> Vec<u8> {
-    todo!("Implemented in M5")
-}
-
-pub fn decode_lacing(_segments: &[u8]) -> Result<Vec<usize>, OggError> {
-    Err(OggError::Unimplemented)
-}
+pub use crate::crc::{ogg_crc32, ogg_crc32_update};
+pub use crate::lacing::{
+    decode_lacing, decode_lacing_ex, encode_lacing, verified_lacing_roundtrip,
+};
+pub use crate::page::{verified_page_roundtrip, OggPacket, OggPage};
+pub use crate::stream::{
+    OggMuxObservation, OggMuxTracker, OggPageDiagnostics, OggStreamState,
+};
+pub use crate::sync::{resync_step, scan_next_page, OggSyncState, ResyncAction, SyncScan};
