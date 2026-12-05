@@ -265,6 +265,7 @@ dependencies = [
 name = "opus-rtp"
 version = "0.1.0"
 dependencies = [
+ "ogg-core",
  "ogg-opus",
  "opus-rs",
 ]

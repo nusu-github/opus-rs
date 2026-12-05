@@ -6,6 +6,7 @@ license = "BSD-3-Clause"
 description = "Pure-Rust RFC 7587/3550 Opus RTP packetizer/depacketizer, pcap reader, and UDP transport"
 
 [dependencies]
+ogg-core = { path = "../ogg-core" }
 ogg-opus = { path = "../ogg-opus" }
 opus-rs = { path = "../../rust" }
 
