@@ -6,7 +6,7 @@ license = "BSD-3-Clause"
 description = "Pure-Rust opus-tools CLI suite (opusenc, opusdec, opusinfo, opusrtp)"
 
 [dependencies]
-opus-rs = { path = "../../rust" }
+opus-rs = { path = "../../rust", features = ["enable_qext"] }
 ogg-core = { path = "../ogg-core" }
 ogg-opus = { path = "../ogg-opus" }
 opus-rtp = { path = "../opus-rtp" }
